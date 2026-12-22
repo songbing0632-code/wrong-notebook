@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './support/fixtures';
 import { ADMIN_PASSWORD } from './helpers';
 
 test.describe.configure({ mode: 'serial' });
@@ -14,13 +14,21 @@ for (const viewport of [{ name: '桌面', width: 1280, height: 900 }, { name: '�
         await page.getByLabel(/邮箱|Email/).fill('admin@localhost');
         await page.getByLabel(/^密码$|^Password$/).fill(ADMIN_PASSWORD);
         await page.getByRole('button', { name: /登录|Login/ }).click();
-        await page.waitForURL('**/');
+        await page.waitForURL('**/admin');
+
+        const openAdvancedSettings = async () => {
+            await page.getByRole('button', { name: '设置', exact: true }).click();
+            const advancedButton = page.getByRole('button', { name: /高级设置|Advanced Settings/ });
+            if ((await advancedButton.getAttribute('aria-expanded')) !== 'true') {
+                await advancedButton.click();
+            }
+        };
 
         const original = await (await page.request.get('/api/user')).json();
         const ids: string[] = [];
         try {
             expect((await page.request.patch('/api/user', { data: { gradeRecognitionMode: 'fixed', fixedGradeSemester: null } })).ok()).toBeTruthy();
-            await page.getByRole('button', { name: '设置', exact: true }).click();
+            await openAdvancedSettings();
             await page.locator('#question-grade-mode').selectOption('fixed');
             await page.locator('#question-fixed-grade').selectOption('三年级下');
             await page.getByRole('button', { name: '保存年级规则' }).click();
@@ -29,7 +37,7 @@ for (const viewport of [{ name: '桌面', width: 1280, height: 900 }, { name: '�
             expect(await (await page.request.get('/api/user')).json()).toMatchObject({ gradeRecognitionMode: 'fixed', fixedGradeSemester: '三年级下' });
 
             await page.reload();
-            await page.getByRole('button', { name: '设置', exact: true }).click();
+            await openAdvancedSettings();
             await expect(page.locator('#question-grade-mode')).toHaveValue('fixed');
             await expect(page.locator('#question-fixed-grade')).toHaveValue('三年级下');
             await page.screenshot({ path: test.info().outputPath(`${viewport.width}-grade-settings.png`), fullPage: true });
@@ -45,14 +53,15 @@ for (const viewport of [{ name: '桌面', width: 1280, height: 900 }, { name: '�
 
             // 无所属错题本也能保存年级，刷新后仍保留手工选择。
             await page.goto(`/error-items/${fixed.id}`);
-            await page.getByRole('button', { name: '编辑年级/学期' }).click();
+            const editMetadataButton = page.getByRole('heading', { name: '试题信息' }).locator('..').getByRole('button', { name: '编辑' });
+            await editMetadataButton.click();
             await page.locator('#detail-grade-semester').selectOption('初二上');
             await page.getByRole('button', { name: '保存', exact: true }).click();
-            await expect(page.getByRole('button', { name: '编辑年级/学期' })).toBeVisible();
+            await expect(editMetadataButton).toBeVisible();
             await page.reload();
             expect((await (await page.request.get(`/api/error-items/${fixed.id}`)).json()).gradeSemester).toBe('初二上');
 
-            await page.getByRole('button', { name: '设置', exact: true }).click();
+            await openAdvancedSettings();
             await page.locator('#question-grade-mode').selectOption('ai');
             await expect(page.locator('#question-fixed-grade')).toHaveCount(0);
             await page.getByRole('button', { name: '保存年级规则' }).click();
@@ -67,7 +76,7 @@ for (const viewport of [{ name: '桌面', width: 1280, height: 900 }, { name: '�
             expect(recognized.gradeSemester).toBe('高二下');
             expect((await (await page.request.get(`/api/error-items/${fixed.id}`)).json()).gradeSemester).toBe('初二上');
             await page.reload();
-            await page.getByRole('button', { name: '设置', exact: true }).click();
+            await openAdvancedSettings();
             await expect(page.locator('#question-grade-mode')).toHaveValue('ai');
         } finally {
             for (const id of ids) await page.request.delete(`/api/error-items/${id}/delete`);

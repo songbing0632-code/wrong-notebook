@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { act } from 'react';
 import type { ComponentProps, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -25,6 +26,7 @@ vi.mock('@/components/geogebra-demo', () => ({ GeogebraDemo: () => null }));
 vi.mock('@/components/paper-group-select', () => ({
     PaperGroupSelect: ({ value, onChange }: { value: string; onChange: (v: string) => void }) => (
         <select value={value} onChange={(e) => onChange(e.target.value)}>
+            <option value="">选择卷别</option>
             <option value="group-a">A卷</option>
             <option value="group-b">B卷</option>
             <option value="group-other">其他</option>
@@ -109,15 +111,16 @@ describe('校对页的默认卷别与手工覆盖', () => {
         ] : {});
     });
 
-    it.each([[1, 'group-a'], [2, 'group-a'], [3, 'group-a'], [4, 'group-b'], [5, 'group-b']] as const)('%i 星校对题默认显示并保存为 %s 分组', async (difficultyStars, paperLevel) => {
+    it.each([[1, 'group-a'], [2, 'group-a'], [3, 'group-a'], [4, 'group-b'], [5, 'group-b']] as const)('%i 星校对题预览 %s 分组并由服务端决定最终归属', async (difficultyStars, paperLevel) => {
         await renderEditor({ difficultyStars });
         expect(paperSelect().value).toBe(paperLevel);
         await clickButton(translations.zh.editor.save);
-        expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ paperLevel, difficultyStars }));
+        expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ paperLevel: undefined, difficultyStars }));
     });
 
     it('未手工选卷时，修改星级会更新默认卷别', async () => {
-        await renderEditor({ difficultyStars: 3 });
+        await renderEditor();
+        expect(paperSelect().value).toBe('');
         await clickStar(4);
         expect(paperSelect().value).toBe('group-b');
         await clickStar(2);
@@ -143,5 +146,44 @@ describe('校对页的默认卷别与手工覆盖', () => {
         await clickButton(translations.zh.editor.reanswer);
         await act(async () => {}); // 等待 setData 生效
         expect(paperSelect().value).toBe('group-other');
+    });
+
+    it('传入放弃回调后显示「放弃此题」，点击后调用回调', async () => {
+        const onDiscard = vi.fn();
+        await act(async () => root.render(
+            <LanguageProvider><CorrectionEditor
+                initialData={{
+                    questionText: '求和', answerText: '4', analysis: '解析', subject: '数学', knowledgePoints: [], requiresImage: false,
+                    wrongAnswerText: '', mistakeAnalysis: '', mistakeStatus: 'unknown',
+                }}
+                initialSubjectId="math"
+                onSave={onSave}
+                onCancel={() => undefined}
+                onDiscard={onDiscard}
+            /></LanguageProvider>,
+        ));
+        await clickButton(translations.zh.editor.discard);
+        expect(onDiscard).toHaveBeenCalledTimes(1);
+    });
+
+    it('传入配图工具后可去掉配图，保存时生效', async () => {
+        await act(async () => root.render(
+            <LanguageProvider><CorrectionEditor
+                initialData={{
+                    questionText: '求和', answerText: '4', analysis: '解析', subject: '数学', knowledgePoints: [], requiresImage: false,
+                    wrongAnswerText: '', mistakeAnalysis: '', mistakeStatus: 'unknown', hasFigure: true, figureSvg: '<svg/>',
+                }}
+                initialSubjectId="math"
+                onSave={onSave}
+                onCancel={() => undefined}
+                figureTools={(_, update) => (
+                    <button onClick={() => update({ hasFigure: false, figureSvg: null })}>{translations.zh.figure.remove}</button>
+                )}
+            /></LanguageProvider>,
+        ));
+
+        await clickButton(translations.zh.figure.remove);
+        await clickButton(translations.zh.editor.save);
+        expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ hasFigure: false, figureSvg: null }));
     });
 });

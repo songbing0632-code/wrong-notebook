@@ -1,15 +1,16 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { getServerSession } from 'next-auth';
-import { authOptions } from '@/lib/auth';
+import { NextResponse } from 'next/server';
 import { OpenAIProvider, DEFAULT_OPENAI_MODEL } from '@/lib/ai/openai-provider';
-import { GeminiProvider } from '@/lib/ai/gemini-provider';
+import { GeminiProvider, DEFAULT_GEMINI_MODEL } from '@/lib/ai/gemini-provider';
 import { AzureOpenAIProvider } from '@/lib/ai/azure-provider';
 import { AnthropicProvider, DEFAULT_ANTHROPIC_MODEL } from '@/lib/ai/anthropic-provider';
 import { MiniMaxCodeProvider } from '@/lib/ai/minimax-code-provider';
-import { DEFAULT_MINIMAX_CODE_MODEL } from '@/lib/minimax-code/constants';
-import { isVendorProvider, resolveVendorConfig } from '@/lib/ai/vendor-presets';
-import type { VendorProviderId } from '@/lib/ai/vendor-presets';
-import { requireAdmin } from '@/lib/auth-utils';
+import { DEFAULT_MINIMAX_CODE_GLOBAL_MODEL, DEFAULT_MINIMAX_CODE_MODEL } from '@/lib/minimax-code/constants';
+import { hasDefaultApiKey, isVendorProvider } from '@/lib/ai/vendor-presets';
+import { createVendorProvider } from '@/lib/ai/vendor-provider';
+import { withAdmin } from '@/lib/api-handler';
+import { aiTestBodySchema } from '@/lib/schemas/ai';
+import type { AITestResponse } from '@/lib/ai/connection-test';
+import { parseErrorCode } from '@/lib/ai/error-classification';
 import { createLogger } from '@/lib/logger';
 import { getErrorDetail } from '@/lib/error-message';
 
@@ -19,104 +20,16 @@ const logger = createLogger('api:ai:test');
 const TEST_IMAGE_BASE64 = '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAoHBwgHBgoICAgLCgoLDhgQDg0NDh0VFhEYIx8lJCIfIiEmKzcvJik0KSEiMEExNDk7Pj4+JS5ESUM8SDc9Pjv/2wBDAQoLCw4NDhwQEBw7KCIoOzs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozv/wAARCABkAMgDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD2aiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACobu5js7SW5lDFIkLsEXJIA6AdzU1QXpuxZTfYVha62HyhOxCbu24gE4+lAEOm6kmorPiCa3ltpfKmhm27kbarfwkg5VlPBPWrAuYXgeaOQSohYMY/n5UkMOO4IIx1yMVQ0XT57XS3tr1EWaRmaWSK4Z2lZurltqkEnPAHAAx04ZpegnR9MurW0vJjNPJNIksrvIIy7u6/KzHpu5P8WMnk0ATabrEeozz25tbi1ngRJGinC7tr52n5WOM7W4OCMcjpVy5uEtbWW5k3bIULttUscAZOAOprL0fS7m2vL+7uobS2a9Cb4bUlkLjdukJKj5m3AHjog5NS6NoNtonnfZ33edt3fuIY+mf+eaLnr3z7d6AJ9N1NNSSbEE1vLby+VLDMF3I21WH3SR91lPB71dqpYWYtEmyoDzTySud27dluOcD+EKMdsYycZNugAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigD/2Q==';
 const TEST_IMAGE_MIME = 'image/jpeg';
 
-// 解析错误并返回标准化错误代码（前端负责翻译）
-function parseErrorCode(error: unknown): string {
-    const msg = error instanceof Error ? error.message : String(error);
-    const msgLower = msg.toLowerCase();
 
-    // 1. 首先检查是否是 AI Provider 抛出的标准错误代码（直接传递）
-    const aiErrorCodes = [
-        'AI_CONNECTION_FAILED', 'AI_TIMEOUT_ERROR', 'AI_QUOTA_EXCEEDED',
-        'AI_PERMISSION_DENIED', 'AI_NOT_FOUND', 'AI_RESPONSE_ERROR',
-        'AI_AUTH_ERROR', 'AI_SERVICE_UNAVAILABLE', 'AI_UNKNOWN_ERROR'
-    ];
-    for (const code of aiErrorCodes) {
-        if (msg.includes(code)) {
-            return code;
-        }
-    }
-
-    // 2. 原始错误消息解析（用于非 AI Provider 错误）
-    // 认证错误
-    if (msgLower.includes('401') || msgLower.includes('unauthorized') || msgLower.includes('api key')) {
-        return 'AI_AUTH_ERROR';
-    }
-    // 权限错误
-    if (msgLower.includes('403') || msgLower.includes('forbidden')) {
-        return 'AI_PERMISSION_DENIED';
-    }
-    // 资源不存在 / 模型不存在 / 404
-    if (msgLower.includes('404') || msgLower.includes('not found')) {
-        return 'AI_NOT_FOUND';
-    }
-    // 频率限制 / 配额
-    if (msgLower.includes('429') || msgLower.includes('rate limit') || msgLower.includes('too many') || msgLower.includes('quota') || msgLower.includes('额度')) {
-        return 'AI_QUOTA_EXCEEDED';
-    }
-    // 网络/连接错误
-    if (msgLower.includes('fetch failed') || msgLower.includes('network') || msgLower.includes('connect') ||
-        msgLower.includes('enotfound') || msgLower.includes('econnrefused') || msgLower.includes('etimedout') ||
-        msgLower.includes('econnreset')) {
-        return 'AI_CONNECTION_FAILED';
-    }
-    // 超时 (包括 408)
-    if (msgLower.includes('timeout') || msgLower.includes('timed out') || msgLower.includes('aborted') || msgLower.includes('408')) {
-        return 'AI_TIMEOUT_ERROR';
-    }
-    // 服务器错误
-    if (msgLower.includes('500') || msgLower.includes('502') || msgLower.includes('503') || msgLower.includes('504') || msgLower.includes('overloaded')) {
-        return 'AI_UNKNOWN_ERROR';
-    }
-    // AI 响应格式错误
-    if (msgLower.includes('invalid json') || msgLower.includes('parse') || msgLower.includes('missing critical xml')) {
-        return 'AI_RESPONSE_ERROR';
-    }
-
-    // 兜底：返回未知错误
-    return 'AI_UNKNOWN_ERROR';
-}
-
-export interface AITestRequest {
-    provider: 'openai' | 'gemini' | 'azure' | 'anthropic' | 'minimax-code' | VendorProviderId;
-    /** MiniMax Code 使用已登录的凭据，不需要 apiKey */
-    apiKey?: string;
-    baseUrl?: string;
-    model?: string;
-    // Azure 特有
-    endpoint?: string;
-    deploymentName?: string;
-    apiVersion?: string;
-    // 语言
-    language?: 'zh' | 'en';
-}
-
-export interface AITestResponse {
-    success: boolean;
-    textSupport: boolean;
-    visionSupport: boolean;
-    textError?: string;
-    visionError?: string;
-    /** 服务商的原始报错，便于管理员排查 */
-    textErrorDetail?: string;
-    visionErrorDetail?: string;
-    modelInfo?: string;
-}
-
-export async function POST(request: NextRequest) {
+async function handlePost(request: Request) {
     try {
-        // 验证登录；测试会让服务端请求调用方给出的地址，只允许管理员
-        const session = await getServerSession(authOptions);
-        if (!session?.user) {
-            return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+        const parsed = aiTestBodySchema.safeParse(await request.json().catch(() => null));
+        if (!parsed.success) {
+            return NextResponse.json({ error: 'Missing provider or apiKey' }, { status: 400 });
         }
-        if (!requireAdmin(session)) {
-            return NextResponse.json({ error: 'Admin access required' }, { status: 403 });
-        }
+        const { provider, apiKey, baseUrl, model, endpoint, deploymentName, apiVersion, thinkingLevel, language = 'zh' } = parsed.data;
 
-        const body: AITestRequest = await request.json();
-        const { provider, apiKey, baseUrl, model, endpoint, deploymentName, apiVersion, language = 'zh' } = body;
-
-        if (!provider || (!apiKey && provider !== 'minimax-code')) {
+        if (!apiKey && provider !== 'minimax-code' && provider !== 'minimax-code-global' && !(isVendorProvider(provider) && hasDefaultApiKey(provider))) {
             return NextResponse.json({ error: 'Missing provider or apiKey' }, { status: 400 });
         }
 
@@ -133,14 +46,15 @@ export async function POST(request: NextRequest) {
         // 辅助函数：判断错误是否为配置/连接问题（不应继续文本测试）
         const isConfigError = (errorCode: string) => {
             return ['AI_AUTH_ERROR', 'AI_CONNECTION_FAILED', 'AI_TIMEOUT_ERROR',
-                'AI_QUOTA_EXCEEDED', 'AI_PERMISSION_DENIED', 'AI_SERVICE_UNAVAILABLE'].includes(errorCode);
+                'AI_QUOTA_EXCEEDED', 'AI_PERMISSION_DENIED', 'AI_SERVICE_UNAVAILABLE',
+                'AI_NOT_FOUND'].includes(errorCode);
         };
 
         // 优化策略：先视觉测试，成功则一步完成；失败则根据错误类型决定是否进行文本测试
         // 测试 1: 视觉（多模态）能力
         try {
             if (provider === 'openai') {
-                const openai = new OpenAIProvider({ apiKey, baseUrl, model });
+                const openai = new OpenAIProvider({ apiKey, baseUrl, model, thinkingLevel });
                 const result = await openai.analyzeImage(TEST_IMAGE_BASE64, TEST_IMAGE_MIME, language);
                 if (result.questionText || result.analysis) {
                     // 视觉成功 → 文本和视觉都支持，一步完成
@@ -149,35 +63,36 @@ export async function POST(request: NextRequest) {
                     modelInfo = model || DEFAULT_OPENAI_MODEL;
                 }
             } else if (provider === 'gemini') {
-                const gemini = new GeminiProvider({ apiKey, baseUrl, model });
+                const gemini = new GeminiProvider({ apiKey, baseUrl, model, thinkingLevel });
                 const result = await gemini.analyzeImage(TEST_IMAGE_BASE64, TEST_IMAGE_MIME, language);
                 if (result.questionText || result.analysis) {
                     textSupport = true;
                     visionSupport = true;
-                    modelInfo = model || 'gemini-2.0-flash';
+                    modelInfo = model || DEFAULT_GEMINI_MODEL;
                 }
             } else if (provider === 'anthropic') {
-                const anthropic = new AnthropicProvider({ apiKey, baseUrl, model });
+                const anthropic = new AnthropicProvider({ apiKey, baseUrl, model, thinkingLevel });
                 const result = await anthropic.analyzeImage(TEST_IMAGE_BASE64, TEST_IMAGE_MIME, language);
                 if (result.questionText || result.analysis) {
                     textSupport = true;
                     visionSupport = true;
                     modelInfo = model || DEFAULT_ANTHROPIC_MODEL;
                 }
-            } else if (provider === 'minimax-code') {
-                const result = await new MiniMaxCodeProvider({ model }).analyzeImage(TEST_IMAGE_BASE64, TEST_IMAGE_MIME, language);
+            } else if (provider === 'minimax-code' || provider === 'minimax-code-global') {
+                const site = provider === 'minimax-code-global' ? 'global' : 'cn';
+                const result = await new MiniMaxCodeProvider({ model, thinkingLevel }, site).analyzeImage(TEST_IMAGE_BASE64, TEST_IMAGE_MIME, language);
                 if (result.questionText || result.analysis) {
                     textSupport = true;
                     visionSupport = true;
-                    modelInfo = model || DEFAULT_MINIMAX_CODE_MODEL;
+                    modelInfo = model || (site === 'global' ? DEFAULT_MINIMAX_CODE_GLOBAL_MODEL : DEFAULT_MINIMAX_CODE_MODEL);
                 }
             } else if (isVendorProvider(provider)) {
-                const vendorConfig = resolveVendorConfig(provider, { apiKey, baseUrl, model });
-                const result = await new OpenAIProvider(vendorConfig).analyzeImage(TEST_IMAGE_BASE64, TEST_IMAGE_MIME, language);
+                const { service, config } = createVendorProvider(provider, { apiKey, baseUrl, model, thinkingLevel });
+                const result = await service.analyzeImage(TEST_IMAGE_BASE64, TEST_IMAGE_MIME, language);
                 if (result.questionText || result.analysis) {
                     textSupport = true;
                     visionSupport = true;
-                    modelInfo = vendorConfig.model;
+                    modelInfo = config.model;
                 }
             } else if (provider === 'azure') {
                 if (!endpoint || !deploymentName) {
@@ -188,7 +103,8 @@ export async function POST(request: NextRequest) {
                     endpoint,
                     deploymentName,
                     apiVersion,
-                    model
+                    model,
+                    thinkingLevel
                 });
                 const result = await azure.analyzeImage(TEST_IMAGE_BASE64, TEST_IMAGE_MIME, language);
                 if (result.questionText || result.analysis) {
@@ -220,7 +136,7 @@ export async function POST(request: NextRequest) {
         if (!textSupport && !textError) {
             try {
                 if (provider === 'openai') {
-                    const openai = new OpenAIProvider({ apiKey, baseUrl, model });
+                    const openai = new OpenAIProvider({ apiKey, baseUrl, model, thinkingLevel });
                     const result = await openai.generateSimilarQuestion(
                         '1+1=?',
                         ['基础算术'],
@@ -232,7 +148,7 @@ export async function POST(request: NextRequest) {
                         modelInfo = model || DEFAULT_OPENAI_MODEL;
                     }
                 } else if (provider === 'gemini') {
-                    const gemini = new GeminiProvider({ apiKey, baseUrl, model });
+                    const gemini = new GeminiProvider({ apiKey, baseUrl, model, thinkingLevel });
                     const result = await gemini.generateSimilarQuestion(
                         '1+1=?',
                         ['基础算术'],
@@ -241,27 +157,28 @@ export async function POST(request: NextRequest) {
                     );
                     if (result.questionText) {
                         textSupport = true;
-                        modelInfo = model || 'gemini-2.0-flash';
+                        modelInfo = model || DEFAULT_GEMINI_MODEL;
                     }
                 } else if (provider === 'anthropic') {
-                    const anthropic = new AnthropicProvider({ apiKey, baseUrl, model });
+                    const anthropic = new AnthropicProvider({ apiKey, baseUrl, model, thinkingLevel });
                     const result = await anthropic.generateSimilarQuestion('1+1=?', ['基础算术'], language, 'easy');
                     if (result.questionText) {
                         textSupport = true;
                         modelInfo = model || DEFAULT_ANTHROPIC_MODEL;
                     }
-                } else if (provider === 'minimax-code') {
-                    const result = await new MiniMaxCodeProvider({ model }).generateSimilarQuestion('1+1=?', ['基础算术'], language, 'easy');
+                } else if (provider === 'minimax-code' || provider === 'minimax-code-global') {
+                    const site = provider === 'minimax-code-global' ? 'global' : 'cn';
+                    const result = await new MiniMaxCodeProvider({ model, thinkingLevel }, site).generateSimilarQuestion('1+1=?', ['基础算术'], language, 'easy');
                     if (result.questionText) {
                         textSupport = true;
-                        modelInfo = model || DEFAULT_MINIMAX_CODE_MODEL;
+                        modelInfo = model || (site === 'global' ? DEFAULT_MINIMAX_CODE_GLOBAL_MODEL : DEFAULT_MINIMAX_CODE_MODEL);
                     }
                 } else if (isVendorProvider(provider)) {
-                    const vendorConfig = resolveVendorConfig(provider, { apiKey, baseUrl, model });
-                    const result = await new OpenAIProvider(vendorConfig).generateSimilarQuestion('1+1=?', ['基础算术'], language, 'easy');
+                    const { service, config } = createVendorProvider(provider, { apiKey, baseUrl, model, thinkingLevel });
+                    const result = await service.generateSimilarQuestion('1+1=?', ['基础算术'], language, 'easy');
                     if (result.questionText) {
                         textSupport = true;
-                        modelInfo = vendorConfig.model;
+                        modelInfo = config.model;
                     }
                 } else if (provider === 'azure') {
                     const azure = new AzureOpenAIProvider({
@@ -269,7 +186,8 @@ export async function POST(request: NextRequest) {
                         endpoint,
                         deploymentName,
                         apiVersion,
-                        model
+                        model,
+                        thinkingLevel,
                     });
                     const result = await azure.generateSimilarQuestion(
                         '1+1=?',
@@ -312,3 +230,5 @@ export async function POST(request: NextRequest) {
         );
     }
 }
+
+export const POST = withAdmin(handlePost);

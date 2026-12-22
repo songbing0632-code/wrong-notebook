@@ -1,22 +1,29 @@
 import OpenAI from "openai";
 import type { ChatCompletion } from "openai/resources/chat/completions";
-import type { AIService, GradeLevel, ParsedQuestion, DifficultyLevel, AIConfig, ReanswerQuestionResult, GeogebraAnalysisResult, MasteryEvaluationInput, MasteryEvaluationResult, AnswerGradingInput, AnswerGradingResult, TagSuggestionInput, TagSuggestionResult, CandidateTags, FigureResult } from "./types";
-import { generateGradeRecognitionRequest, generateAnalyzeRequest, generateSimilarQuestionRequest, generateGeogebraRequest, generateMasteryRequest, generateGradingRequest, generateTagSuggestRequest, generateFigureRequest, generateSvgAnimationRequest, generateSvgNarrationRequest, generateLatexFixRequest } from './prompt-requests';
-import { parseNarration, sanitizeSvgAnimation } from '../svg-animation';
-import type { NarrationSegment } from '../svg-animation';
-import { parseLatexFix } from './latex-fix';
-import type { LatexFixInput, LatexFixResult } from './latex-fix';
-import { getAppConfig } from '../config';
-import { parseGradeRecognition, safeParseParsedQuestion, parseMasteryEvaluation, parseAnswerGrading, normalizeSubject, parseTagSuggestion, parseDifficultyStars, parseFigure } from './schema';
-import { prefetchSubjectTags } from './tag-service';
+import type { AIService, AIConfig } from "./types";
+import type { CompletionRequest } from './base-provider';
+import type { CompletionResult } from './completion';
+import { compactUsage, readRequestId } from './completion';
+import { BaseAIProvider } from './base-provider';
 import { createLogger } from '../logger';
-import { AI_OUTPUT_TRUNCATED, withTruncationRetry } from './truncation';
-import { normalizeMistakeStatusForSave } from '../mistake-status';
-import { parseRecognizedGrade } from '../question-grade';
-import { normalizeGeneratedQuestion } from './generated-question';
-import { normalizeAiQuestionTags } from './knowledge-points';
+import { getErrorMessage } from '../error-message';
+import { isMaxTokensUnsupportedError } from './model-output-limits';
+import { AI_OUTPUT_TRUNCATED, withModelOutputLimit } from './truncation';
+import { isAIErrorCode, parseErrorCode } from './error-classification';
+import { normalizeThinkingLevel, openAICompatibleThinkingParams } from './thinking-level';
+import type { ThinkingLevel } from './thinking-level';
 
 const logger = createLogger('ai:openai');
+
+export const DEFAULT_OPENAI_MODEL = 'gpt-6.2-sol';
+
+/** 运行期遇到明确要求 max_completion_tokens 的模型，后续直接改用新参数名 */
+const maxCompletionTokenModels = new Set<string>();
+
+function prefersMaxCompletionTokens(model: string): boolean {
+    const key = model.trim().toLowerCase();
+    return maxCompletionTokenModels.has(key) || /(^|[/-])(o[1-9]|gpt-[5-9]|grok-4(?:\.|-|$))/i.test(key);
+}
 
 /** 发给 LongCat 的消息内容片段：OpenAI 格式的文字、图片，以及 LongCat 的 input_image */
 type LongCatContentPart =
@@ -29,21 +36,23 @@ interface LongCatMessage {
     content: string | LongCatContentPart[];
 }
 
-export const DEFAULT_OPENAI_MODEL = 'gpt-6.1-sol';
-
 type OpenAIUserContent = string | Array<
     { type: "text"; text: string } |
     { type: "image_url"; image_url: { url: string } }
 >;
 
-export class OpenAIProvider implements AIService {
-    private openai: OpenAI;
-    private model: string;
-    private baseURL: string;
-    private apiKey: string;
+export class OpenAIProvider extends BaseAIProvider implements AIService {
+    protected readonly providerName: string = 'OpenAI';
+    protected openai: OpenAI;
+    protected model: string;
+    protected baseURL: string;
+    protected apiKey: string;
+    /** 思考等级；发送为 reasoning_effort */
+    protected thinkingLevel?: ThinkingLevel;
     private isLongCat: boolean;
 
-    constructor(config?: AIConfig) {
+    constructor(config?: AIConfig, private readonly requestFetch?: typeof fetch) {
+        super();
         const apiKey = config?.apiKey;
         const baseURL = config?.baseUrl;
 
@@ -51,25 +60,44 @@ export class OpenAIProvider implements AIService {
             throw new Error("AI_AUTH_ERROR: OPENAI_API_KEY is required for OpenAI provider");
         }
 
-        this.openai = new OpenAI({
-            apiKey: apiKey,
-            baseURL: baseURL || undefined,
-            defaultHeaders: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-            },
-        });
-
         this.model = config?.model || DEFAULT_OPENAI_MODEL;
         this.baseURL = baseURL || 'https://api.openai.com/v1';
         this.apiKey = apiKey;
+        this.thinkingLevel = normalizeThinkingLevel(config?.thinkingLevel);
         this.isLongCat = this.baseURL.includes('longcat.chat');
+        this.openai = this.createClient(config);
 
         logger.info({
             provider: 'OpenAI',
             model: this.model,
-            baseURL: this.baseURL,
-            apiKeyPrefix: apiKey.substring(0, 8) + '...'
+            baseURL: this.baseURL
         }, 'AI Provider initialized');
+    }
+
+    /** 创建 SDK 客户端；Azure 等子类可覆盖以使用其他 OpenAI 兼容客户端 */
+    protected createClient(config: AIConfig): OpenAI {
+        return new OpenAI({
+            apiKey: this.apiKey,
+            ...(this.requestFetch ? { fetch: this.requestFetch } : {}),
+            baseURL: config?.baseUrl || undefined,
+            defaultHeaders: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            },
+        });
+    }
+
+    /** 请求体中的 model 字段（Azure 使用 deployment 名称） */
+    protected get requestModel(): string {
+        return this.model;
+    }
+
+    protected get configuredModel(): string {
+        return this.model;
+    }
+
+    /** withModelOutputLimit 使用的模型名（Azure 使用显示名而非 deployment） */
+    protected get outputLimitModel(): string {
+        return this.model;
     }
 
     private adaptMessagesForLongCat(messages: LongCatMessage[]): LongCatMessage[] {
@@ -93,169 +121,55 @@ export class OpenAIProvider implements AIService {
         });
     }
 
-    private extractTag(text: string, tagName: string): string | null {
-        const startTag = `<${tagName}>`;
-        const endTag = `</${tagName}>`;
-        const startIndex = text.indexOf(startTag);
+    /**
+     * 发送一次单轮对话，返回正文、token 用量与请求 ID。
+     * 有图片且为 LongCat 时绕过 SDK 直接 fetch（LongCat 用 input_image 格式）；
+     * 配图重绘（figure）时图片放在文字前，其余任务图片放在文字后。
+     */
+    protected async complete(request: CompletionRequest): Promise<CompletionResult> {
+        const systemMessage = { role: "system", content: request.system };
+        let userContent: OpenAIUserContent = request.user;
 
-        // 如果找不到开始标签，返回 null
-        if (startIndex === -1) {
-            return null;
+        const requestImages = request.images?.length ? request.images : request.image ? [request.image] : [];
+        if (requestImages.length > 0) {
+            const imageParts = requestImages.map((image) => ({
+                type: "image_url" as const,
+                image_url: {
+                    url: image.base64.startsWith('data:')
+                        ? image.base64
+                        : `data:${image.mimeType || 'image/jpeg'};base64,${image.base64}`,
+                },
+            }));
+            // 配图重绘：图片在文字前；其余任务（含多页分题）图片按顺序放在文字后
+            userContent = request.task === 'figure'
+                ? [...imageParts, { type: "text", text: request.user }]
+                : [{ type: "text", text: request.user }, ...imageParts];
         }
 
-        const contentStartIndex = startIndex + startTag.length;
-        const endIndex = text.lastIndexOf(endTag);
-
-        // 特殊处理：如果闭合标签丢失（通常主要发生在最后的 analysis 标签被截断时）
-        // 我们尝试读取到字符串末尾
-        if (endIndex === -1 && tagName === 'analysis') {
-            logger.warn({ tagName }, 'Tag was verified unclosed, treating as truncated and reading to end');
-            return text.substring(contentStartIndex).trim();
-        }
-
-        if (endIndex === -1 || contentStartIndex >= endIndex) {
-            return null;
-        }
-
-        return text.substring(contentStartIndex, endIndex).trim();
-    }
-
-    private parseResponse(text: string): ParsedQuestion {
-        logger.debug({ textLength: text.length }, 'Parsing AI response');
-
-        const questionText = this.extractTag(text, "question_text");
-        const answerText = this.extractTag(text, "answer_text");
-        const analysis = this.extractTag(text, "analysis");
-        const subjectRaw = this.extractTag(text, "subject");
-        const knowledgePointsRaw = this.extractTag(text, "knowledge_points");
-        const requiresImageRaw = this.extractTag(text, "requires_image");
-        const wrongAnswerText = this.extractTag(text, "wrong_answer_text") || "";
-        const mistakeAnalysis = this.extractTag(text, "mistake_analysis") || "";
-        const mistakeStatusRaw = this.extractTag(text, "mistake_status");
-
-        // Basic Validation
-        if (!questionText || !answerText || !analysis) {
-            logger.error({ rawTextSample: text.substring(0, 500) }, 'Missing critical XML tags');
-            throw new Error("Invalid AI response: Missing critical XML tags (<question_text>, <answer_text>, or <analysis>)");
-        }
-
-        // Process Subject
-        let subject: ParsedQuestion['subject'] = '其他';
-        const validSubjects: ParsedQuestion['subject'][] = ["数学", "物理", "化学", "生物", "英语", "语文", "历史", "地理", "政治", "其他"];
-        if (subjectRaw && (validSubjects as string[]).includes(subjectRaw)) {
-            subject = subjectRaw as ParsedQuestion['subject'];
-        }
-
-        // Process Knowledge Points
-        let knowledgePoints: string[] = [];
-        if (knowledgePointsRaw) {
-            // Split by comma or newline, trim whitespaces
-            knowledgePoints = knowledgePointsRaw.split(/[,，\n]/).map(k => k.trim()).filter(k => k.length > 0);
-        }
-
-        // Process requiresImage (default to false if not present or unrecognized)
-        const requiresImage = requiresImageRaw?.toLowerCase().trim() === 'true';
-        const mistakeStatus = normalizeMistakeStatusForSave(mistakeStatusRaw, wrongAnswerText);
-
-        // Construct Result
-        const result: ParsedQuestion = {
-            questionText,
-            answerText,
-            analysis,
-            wrongAnswerText,
-            mistakeAnalysis,
-            mistakeStatus,
-            subject,
-            knowledgePoints,
-            requiresImage,
-            gradeSemester: parseRecognizedGrade(this.extractTag(text, "grade_semester")),
-            difficultyStars: parseDifficultyStars(this.extractTag(text, "difficulty_stars")),
-            ...parseFigure(this.extractTag(text, "has_figure"), this.extractTag(text, "figure_svg")),
+        const thinkingParams = openAICompatibleThinkingParams(this.baseURL, this.outputLimitModel, this.thinkingLevel);
+        const callWithOutputParam = async (maxTokens: number, run: (limitFields: { max_tokens?: number; max_completion_tokens?: number }) => Promise<ChatCompletion>) => {
+            if (prefersMaxCompletionTokens(this.outputLimitModel)) {
+                return run({ max_completion_tokens: maxTokens });
+            }
+            try {
+                return await run({ max_tokens: maxTokens });
+            } catch (error) {
+                if (!isMaxTokensUnsupportedError(getErrorMessage(error))) throw error;
+                maxCompletionTokenModels.add(this.outputLimitModel.trim().toLowerCase());
+                return run({ max_completion_tokens: maxTokens });
+            }
         };
 
-        // Final Schema Validation (just to be safe, though likely compliant by now)
-        const validation = safeParseParsedQuestion(result);
-        if (validation.success) {
-            logger.debug('Validated successfully via XML tags');
-            return validation.data;
-        } else {
-            logger.warn({ validationError: validation.error.format() }, 'Schema validation warning');
-            // We still return it as we trust our extraction more than the schema at this point (or we can throw)
-            // Let's return the extracted data to be permissive
-            return result;
-        }
-    }
+        // LongCat 的多模态格式与 OpenAI 不同，analyze 和 question-split 任务绕过 SDK 直接请求
+        const useLongCatFetch = requestImages.length > 0 && this.isLongCat &&
+            (request.task === 'analyze' || request.task === 'question-split');
 
-    async analyzeImage(imageBase64: string, mimeType: string = "image/jpeg", language: 'zh' | 'en' = 'zh', grade?: GradeLevel | null, subject?: string | null, gradeSemester?: string | null, candidateTags?: CandidateTags): Promise<ParsedQuestion> {
-        const config = getAppConfig();
-
-        // 有错题本学段 + 学科时直接使用其全部知识点，否则按学科、年级取标签
-        const tagOptions = candidateTags ? { candidateTags } : await prefetchSubjectTags(subject, grade);
-
-        const systemPrompt = generateAnalyzeRequest(language, grade, subject, {
-            customTemplate: config.prompts?.analyze,
-            ...tagOptions,
-        }, gradeSemester);
-
-        logger.box('🔍 AI Image Analysis Request', {
-            provider: 'OpenAI',
-            endpoint: `${this.baseURL}/chat/completions`,
-            imageSize: `${imageBase64.length} bytes`,
-            mimeType,
-            model: this.model,
-            language,
-            grade: grade || 'all'
-        });
-        logger.box('📝 Full System Prompt', systemPrompt.system);
-
-        try {
-            // 构建请求参数（用于日志显示，图片数据截断）
-            const requestParamsForLog = {
-                model: this.model,
-                messages: [
-                    {
-                        role: "system",
-                        content: systemPrompt.system
-                    },
-                    {
-                        role: "user",
-                        content: [
-                            { type: "text", text: systemPrompt.user },
-                            {
-                                type: "image_url",
-                                image_url: {
-                                    url: `data:${mimeType};base64,[...${imageBase64.length} bytes base64 data...]`,
-                                },
-                            },
-                        ],
-                    },
-                ],
-                max_tokens: 8192,
-            };
-
-            logger.box('📤 API Request (发送给 AI 的原始请求)', JSON.stringify(requestParamsForLog, null, 2));
-
-            let response: ChatCompletion;
-
-            if (this.isLongCat) {
-                // LongCat 使用不同的多模态格式，绕过 SDK 直接请求
-                const messages = this.adaptMessagesForLongCat([
-                    { role: "system", content: systemPrompt.system },
-                    {
-                        role: "user",
-                        content: [
-                            { type: "text", text: systemPrompt.user },
-                            {
-                                type: "image_url",
-                                image_url: {
-                                    url: `data:${mimeType};base64,${imageBase64}`,
-                                },
-                            },
-                        ],
-                    },
-                ]);
-
-                const res = await fetch(`${this.baseURL}/chat/completions`, {
+        if (useLongCatFetch) {
+            const messages: LongCatMessage[] = [systemMessage, { role: "user", content: userContent }];
+            const adaptedMessages = this.adaptMessagesForLongCat(messages);
+            let longCatRequestId: string | undefined;
+            const response = await withModelOutputLimit((maxTokens) => callWithOutputParam(maxTokens, async (limitFields) => {
+                const res = await (this.requestFetch ?? fetch)(`${this.baseURL}/chat/completions`, {
                     method: 'POST',
                     headers: {
                         'Authorization': `Bearer ${this.apiKey}`,
@@ -263,9 +177,11 @@ export class OpenAIProvider implements AIService {
                     },
                     body: JSON.stringify({
                         model: this.model,
-                        messages,
-                        max_tokens: 8192,
+                        messages: adaptedMessages,
+                        ...limitFields,
+                        ...thinkingParams,
                     }),
+                    signal: request.signal,
                 });
 
                 if (!res.ok) {
@@ -274,504 +190,65 @@ export class OpenAIProvider implements AIService {
                     throw new Error(`${res.status} status code (${errBody})`);
                 }
 
-                response = await res.json() as ChatCompletion;
-            } else {
-                response = await withTruncationRetry((maxTokens) => this.openai.chat.completions.create({
-                    model: this.model,
-                    messages: [
-                        {
-                            role: "system",
-                            content: systemPrompt.system
-                        },
-                        {
-                            role: "user",
-                            content: [
-                            { type: "text", text: systemPrompt.user },
-                                {
-                                    type: "image_url",
-                                    image_url: {
-                                        url: `data:${mimeType};base64,${imageBase64}`,
-                                    },
-                                },
-                            ],
-                        },
-                    ],
-                    // response_format: { type: "json_object" }, // Removing to improve compatibility with 3rd party providers
-                    max_tokens: maxTokens,
-                }), 8192, () => logger.warn('Output truncated by reasoning, retrying with larger max_tokens'), this.model);
-            }
+                longCatRequestId = readRequestId(res.headers);
+                return await res.json() as ChatCompletion;
+            }), this.outputLimitModel);
 
-            logger.box('📦 Full API Response', JSON.stringify(response, null, 2));
-
-            // 检查响应是否有效
-            if (!response || !response.choices || response.choices.length === 0) {
-                logger.error({ response: JSON.stringify(response) }, 'Invalid API response - no choices array');
-                throw new Error("AI_RESPONSE_ERROR: API returned empty or invalid response");
-            }
-
-            const text = response.choices[0]?.message?.content || "";
-
-            logger.box('🤖 AI Raw Response', text);
-
+            const text = response.choices?.[0]?.message?.content || '';
             if (!text) throw new Error("Empty response from AI");
-            const parsedResult = normalizeAiQuestionTags(this.parseResponse(text), tagOptions);
-
-            logger.box('✅ Parsed & Validated Result', JSON.stringify(parsedResult, null, 2));
-
-            return parsedResult;
-
-        } catch (error) {
-            logger.box('❌ Error during AI analysis', {
-                error: error instanceof Error ? error.message : String(error),
-                stack: error instanceof Error ? error.stack : undefined
-            });
-            this.handleError(error);
-            throw error;
+            return this.toCompletionResult(text, response, longCatRequestId);
         }
-    }
 
-    async generateSimilarQuestion(originalQuestion: string, knowledgePoints: string[], language: 'zh' | 'en' = 'zh', difficulty: DifficultyLevel = 'medium', gradeSemester?: string | null, originalFigureSvg?: string | null): Promise<ParsedQuestion> {
-        const config = getAppConfig();
-        const systemPrompt = generateSimilarQuestionRequest(language, originalQuestion, knowledgePoints, difficulty, {
-            customTemplate: config.prompts?.similar,
-            originalFigureSvg,
-        }, gradeSemester);
-        const userPrompt = systemPrompt.user;
-
-        logger.box('🎯 Generate Similar Question Request', {
-            provider: 'OpenAI',
-            endpoint: `${this.baseURL}/chat/completions`,
-            model: this.model,
-            originalQuestion: originalQuestion.substring(0, 100) + '...',
-            knowledgePoints: knowledgePoints.join(', '),
-            difficulty,
-            language
-        });
-        logger.box('📝 System Prompt', systemPrompt.system);
-        logger.box('📝 User Prompt', userPrompt);
-
-        try {
-            const response = await withTruncationRetry((maxTokens) => this.openai.chat.completions.create({
-                model: this.model,
+        let requestId: string | undefined;
+        const response = await withModelOutputLimit((maxTokens) => callWithOutputParam(maxTokens, async (limitFields) => {
+            const payload = {
+                model: this.requestModel,
                 messages: [
-                    { role: "system", content: systemPrompt.system },
-                    { role: "user", content: userPrompt },
+                    { role: "system" as const, content: request.system },
+                    { role: "user" as const, content: userContent },
                 ],
-                // response_format: { type: "json_object" }, // Removing to improve compatibility with 3rd party providers
-                max_tokens: maxTokens,
-            }), 8192, () => logger.warn('Output truncated by reasoning, retrying with larger max_tokens'), this.model);
-
-            // 检查响应是否有效
-            if (!response || !response.choices || response.choices.length === 0) {
-                logger.error({ response: JSON.stringify(response) }, 'Invalid API response - no choices array');
-                throw new Error("AI_RESPONSE_ERROR: API returned empty or invalid response");
-            }
-
-            const text = response.choices[0]?.message?.content || "";
-
-            logger.box('🤖 AI Raw Response', text);
-
-            if (!text) throw new Error("Empty response from AI");
-            const parsedResult = this.parseResponse(text);
-
-            logger.box('✅ Parsed & Validated Result', JSON.stringify(parsedResult, null, 2));
-
-            return normalizeGeneratedQuestion(parsedResult);
-
-        } catch (error) {
-            logger.box('❌ Error during question generation', {
-                error: error instanceof Error ? error.message : String(error),
-                stack: error instanceof Error ? error.stack : undefined
-            });
-            this.handleError(error);
-            throw error;
-        }
-    }
-
-    async reanswerQuestion(questionText: string, language: 'zh' | 'en' = 'zh', subject?: string | null, imageBase64?: string, gradeSemester?: string | null, candidateTags?: CandidateTags): Promise<ReanswerQuestionResult> {
-        const { generateReanswerRequest } = await import('./prompt-requests');
-        const prompt = generateReanswerRequest(language, questionText, subject, { candidateTags }, gradeSemester);
-
-        logger.info({
-            provider: 'OpenAI',
-            endpoint: `${this.baseURL}/chat/completions`,
-            model: this.model,
-            questionLength: questionText.length,
-            subject: subject || 'auto',
-            hasImage: !!imageBase64
-        }, 'Reanswer Question Request');
-        logger.debug({ prompt }, 'Full prompt');
-
-        try {
-            // 根据是否有图片构建不同的消息内容
-            let userContent: OpenAIUserContent = prompt.user;
-            if (imageBase64) {
-                // 如果有图片，构建多模态消息
-                const imageUrl = imageBase64.startsWith('data:') ? imageBase64 : `data:image/jpeg;base64,${imageBase64}`;
-                logger.debug({ imageLength: imageUrl.length }, 'Image added to request');
-                userContent = [
-                    { type: "text", text: prompt.user },
-                    { type: "image_url", image_url: { url: imageUrl } }
-                ];
-            } else {
-                logger.debug({ imageBase64Type: typeof imageBase64, hasValue: !!imageBase64 }, 'No image data');
-            }
-
-            // 打印请求参数
-            const requestParams = {
-                model: this.model,
-                messages: [
-                    { role: "system", content: prompt.system.substring(0, 200) + "..." },
-                    { role: "user", content: typeof userContent === 'string' ? userContent : "[包含图片的多模态消息]" }
-                ],
-                max_tokens: 8192
+                ...limitFields,
+                ...thinkingParams,
             };
-            logger.debug({ requestParams }, 'Request parameters');
+            const { data, response: httpResponse } = await this.openai.chat.completions.create(
+                payload as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
+                { signal: request.signal },
+            ).withResponse();
+            requestId = readRequestId(httpResponse.headers);
+            return data;
+        }), this.outputLimitModel);
 
-            const response = await withTruncationRetry((maxTokens) => this.openai.chat.completions.create({
-                model: this.model,
-                messages: [
-                    { role: "system", content: prompt.system },
-                    { role: "user", content: userContent }
-                ],
-                max_tokens: maxTokens,
-            }), 8192, () => logger.warn('Output truncated by reasoning, retrying with larger max_tokens'), this.model);
-
-            logger.debug({ response: JSON.stringify(response) }, 'Full API response');
-
-            // 检查响应是否有效
+        // analyze/similar/reanswer 对空 choices 抛 AI_RESPONSE_ERROR，其余任务按空响应处理（AI_UNKNOWN_ERROR）
+        if (request.task === 'analyze' || request.task === 'similar' || request.task === 'reanswer') {
             if (!response || !response.choices || response.choices.length === 0) {
                 logger.error({ response: JSON.stringify(response) }, 'Invalid API response - no choices array');
                 throw new Error("AI_RESPONSE_ERROR: API returned empty or invalid response");
             }
-
-            const text = response.choices[0]?.message?.content || "";
-
-            logger.debug({ rawResponse: text }, 'AI raw response');
-
-            if (!text) throw new Error("Empty response from AI");
-
-            // 解析响应
-            const answerText = this.extractTag(text, "answer_text") || "";
-            const analysis = this.extractTag(text, "analysis") || "";
-            const knowledgePointsRaw = this.extractTag(text, "knowledge_points") || "";
-            const knowledgePoints = knowledgePointsRaw.split(/[,，\n]/).map(k => k.trim()).filter(k => k.length > 0);
-            const wrongAnswerText = this.extractTag(text, "wrong_answer_text") || "";
-            const mistakeAnalysis = this.extractTag(text, "mistake_analysis") || "";
-            const mistakeStatus = normalizeMistakeStatusForSave(
-                this.extractTag(text, "mistake_status"),
-                wrongAnswerText
-            );
-
-            logger.info('Reanswer parsed successfully');
-
-            return normalizeAiQuestionTags({ answerText, analysis, knowledgePoints, wrongAnswerText, mistakeAnalysis, mistakeStatus, subject: normalizeSubject(this.extractTag(text, "subject")), gradeSemester: parseRecognizedGrade(this.extractTag(text, "grade_semester")), difficultyStars: parseDifficultyStars(this.extractTag(text, "difficulty_stars")) }, { candidateTags });
-
-        } catch (error) {
-            logger.error({ error, stack: error instanceof Error ? error.stack : undefined }, 'Error during reanswer');
-            this.handleError(error);
-            throw error;
         }
+
+        const text = response.choices?.[0]?.message?.content || "";
+        if (!text) throw new Error("Empty response from AI");
+        return this.toCompletionResult(text, response, requestId);
     }
 
-    async analyzeForGeogebra(questionText: string, answerText: string, analysis: string, previousErrors?: string): Promise<GeogebraAnalysisResult> {
-        const prompt = generateGeogebraRequest(questionText, answerText, analysis, previousErrors);
-
-        logger.info({
-            provider: 'OpenAI',
-            model: this.model,
-            questionLength: questionText.length,
-        }, 'GeoGebra Analysis Request');
-
-        try {
-            const response = await withTruncationRetry((maxTokens) => this.openai.chat.completions.create({
-                model: this.model,
-                messages: [
-                    { role: "system", content: prompt.system },
-                    { role: "user", content: prompt.user }
-                ],
-                max_tokens: maxTokens,
-            }), 4096, () => logger.warn('Output truncated by reasoning, retrying with larger max_tokens'), this.model);
-
-            const text = response.choices[0]?.message?.content || '';
-            logger.debug({ rawResponse: text }, 'GeoGebra AI raw response');
-
-            if (!text) throw new Error("Empty response from AI");
-
-            // Extract JSON from response (handle possible markdown code blocks)
-            let jsonStr = text.trim();
-            const jsonMatch = jsonStr.match(/```(?:json)?\s*([\s\S]*?)```/);
-            if (jsonMatch) {
-                jsonStr = jsonMatch[1].trim();
-            }
-
-            // Try to find JSON object
-            const objStart = jsonStr.indexOf('{');
-            const objEnd = jsonStr.lastIndexOf('}');
-            if (objStart !== -1 && objEnd !== -1) {
-                jsonStr = jsonStr.substring(objStart, objEnd + 1);
-            }
-
-            const parsed = JSON.parse(jsonStr);
-
-            return {
-                suitable: Boolean(parsed.suitable),
-                commands: Array.isArray(parsed.commands) ? parsed.commands : [],
-                description: parsed.description || "",
-            };
-        } catch (error) {
-            logger.error({ error, stack: error instanceof Error ? error.stack : undefined }, 'Error during GeoGebra analysis');
-            this.handleError(error);
-            throw error;
-        }
+    /** 从 Chat Completions 响应取 token 用量和实际模型 */
+    private toCompletionResult(text: string, response: ChatCompletion, requestId: string | undefined): CompletionResult {
+        return {
+            text,
+            usage: compactUsage(response.usage?.prompt_tokens, response.usage?.completion_tokens, response.usage?.prompt_tokens_details?.cached_tokens ?? (response.usage as { prompt_cache_hit_tokens?: number } | undefined)?.prompt_cache_hit_tokens),
+            model: response.model || undefined,
+            requestId,
+        };
     }
 
-    async evaluateMastery(input: MasteryEvaluationInput): Promise<MasteryEvaluationResult> {
-        const prompt = generateMasteryRequest(input);
-
-        logger.info({
-            provider: 'OpenAI',
-            historyCount: input.history.length,
-        }, 'Mastery Evaluation Request');
-
-        try {
-            const response = await withTruncationRetry((maxTokens) => this.openai.chat.completions.create({
-                model: this.model,
-                messages: [
-                    { role: "system", content: prompt.system },
-                    { role: "user", content: prompt.user }
-                ],
-                max_tokens: maxTokens,
-            }), 4096, () => logger.warn('Output truncated by reasoning, retrying with larger max_tokens'), this.model);
-
-            const text = response.choices[0]?.message?.content || '';
-            logger.debug({ rawResponse: text }, 'Mastery AI raw response');
-
-            if (!text) throw new Error("Empty response from AI");
-            return parseMasteryEvaluation(text);
-        } catch (error) {
-            logger.error({ error, stack: error instanceof Error ? error.stack : undefined }, 'Error during mastery evaluation');
-            this.handleError(error);
-            throw error;
-        }
-    }
-
-    async recognizeGrade(questionText: string): Promise<string | null> {
-        const prompt = generateGradeRecognitionRequest(questionText);
-        try {
-            const response = await withTruncationRetry((maxTokens) => this.openai.chat.completions.create({
-                model: this.model,
-                messages: [{ role: 'system', content: prompt.system }, { role: 'user', content: prompt.user }],
-                max_tokens: maxTokens,
-            }), 1024, () => logger.warn('年级识别输出截断，增加上限重试'));
-            return parseGradeRecognition(response.choices[0]?.message?.content || '');
-        } catch (error) {
-            logger.error({ error }, '识别题目年级失败');
-            this.handleError(error);
-            throw error;
-        }
-    }
-
-    async gradeAnswer(input: AnswerGradingInput): Promise<AnswerGradingResult> {
-        const prompt = generateGradingRequest(input);
-        logger.info({ provider: 'OpenAI' }, 'Answer Grading Request');
-
-        try {
-            const response = await withTruncationRetry((maxTokens) => this.openai.chat.completions.create({
-                model: this.model,
-                messages: [
-                    { role: "system", content: prompt.system },
-                    { role: "user", content: prompt.user }
-                ],
-                max_tokens: maxTokens,
-            }), 4096, () => logger.warn('Output truncated by reasoning, retrying with larger max_tokens'), this.model);
-
-            const text = response.choices[0]?.message?.content || '';
-            logger.debug({ rawResponse: text }, 'Grading AI raw response');
-
-            if (!text) throw new Error("Empty response from AI");
-            return parseAnswerGrading(text);
-        } catch (error) {
-            logger.error({ error, stack: error instanceof Error ? error.stack : undefined }, 'Error during answer grading');
-            this.handleError(error);
-            throw error;
-        }
-    }
-
-    async suggestKnowledgeTags(input: TagSuggestionInput): Promise<TagSuggestionResult> {
-        const prompt = generateTagSuggestRequest(input);
-
-        logger.info({
-            provider: 'OpenAI',
-            subject: input.subject,
-            allowedTagCount: input.allowedTags.length,
-        }, 'Tag Suggestion Request');
-
-        try {
-            const response = await withTruncationRetry((maxTokens) => this.openai.chat.completions.create({
-                model: this.model,
-                messages: [
-                    { role: "system", content: prompt.system },
-                    { role: "user", content: prompt.user }
-                ],
-                max_tokens: maxTokens,
-            }), 4096, () => logger.warn('Output truncated by reasoning, retrying with larger max_tokens'), this.model);
-
-            const text = response.choices[0]?.message?.content || '';
-            logger.debug({ rawResponse: text }, 'Tag suggestion AI raw response');
-
-            if (!text) throw new Error("Empty response from AI");
-            return parseTagSuggestion(text, input.allowedTags);
-        } catch (error) {
-            logger.error({ error, stack: error instanceof Error ? error.stack : undefined }, 'Error during tag suggestion');
-            this.handleError(error);
-            throw error;
-        }
-    }
-
-    async generateFigureSvg(imageBase64: string, mimeType: string, questionText?: string | null): Promise<FigureResult> {
-        const prompt = generateFigureRequest(questionText);
-        logger.info({ provider: 'OpenAI', model: this.model, imageSize: imageBase64.length }, 'Figure SVG Request');
-
-        try {
-            const response = await withTruncationRetry((maxTokens) => this.openai.chat.completions.create({
-                model: this.model,
-                messages: [
-                    { role: "system", content: prompt.system },
-                    { role: "user", content: [{ type: "image_url", image_url: { url: `data:${mimeType};base64,${imageBase64}` } }, { type: "text", text: prompt.user }] },
-                ],
-                max_tokens: maxTokens,
-            }), 8192, () => logger.warn('Output truncated by reasoning, retrying with larger max_tokens'), this.model);
-
-            const text = response.choices[0]?.message?.content || '';
-            logger.debug({ rawResponse: text }, 'Figure SVG AI raw response');
-
-            if (!text) throw new Error("Empty response from AI");
-            return parseFigure(this.extractTag(text, "has_figure"), this.extractTag(text, "figure_svg"));
-        } catch (error) {
-            logger.error({ error, stack: error instanceof Error ? error.stack : undefined }, 'Error during figure SVG generation');
-            this.handleError(error);
-            throw error;
-        }
-    }
-
-    async fixLatex(input: LatexFixInput): Promise<LatexFixResult> {
-        const prompt = generateLatexFixRequest(input);
-        logger.info({ provider: 'OpenAI', model: this.model, fields: Object.keys(input) }, 'LaTeX Fix Request');
-
-        try {
-            const response = await withTruncationRetry((maxTokens) => this.openai.chat.completions.create({
-                model: this.model,
-                messages: [
-                    { role: "system", content: prompt.system },
-                    { role: "user", content: prompt.user },
-                ],
-                max_tokens: maxTokens,
-            }), 8192, () => logger.warn('Output truncated by reasoning, retrying with larger max_tokens'), this.model);
-
-            const text = response.choices[0]?.message?.content || '';
-            logger.debug({ rawResponse: text }, 'LaTeX fix AI raw response');
-
-            if (!text) throw new Error("Empty response from AI");
-            return parseLatexFix(text, input);
-        } catch (error) {
-            logger.error({ error, stack: error instanceof Error ? error.stack : undefined }, 'Error during LaTeX fix');
-            this.handleError(error);
-            throw error;
-        }
-    }
-
-    async generateSvgAnimation(questionText: string, answerText: string, analysis: string, figureSvg?: string | null, language: 'zh' | 'en' = 'zh'): Promise<string | null> {
-        const prompt = generateSvgAnimationRequest(questionText, answerText, analysis, figureSvg, language);
-        logger.info({ provider: 'OpenAI', model: this.model, questionLength: questionText.length }, 'SVG Animation Request');
-
-        try {
-            const response = await withTruncationRetry((maxTokens) => this.openai.chat.completions.create({
-                model: this.model,
-                messages: [
-                    { role: "system", content: prompt.system },
-                    { role: "user", content: prompt.user },
-                ],
-                max_tokens: maxTokens,
-            }), 16384, () => logger.warn('Output truncated by reasoning, retrying with larger max_tokens'), this.model);
-
-            const text = response.choices[0]?.message?.content || '';
-            logger.debug({ rawResponse: text }, 'SVG animation AI raw response');
-
-            if (!text) throw new Error("Empty response from AI");
-            return sanitizeSvgAnimation(this.extractTag(text, "svg_animation") || text);
-        } catch (error) {
-            logger.error({ error, stack: error instanceof Error ? error.stack : undefined }, 'Error during SVG animation generation');
-            this.handleError(error);
-            throw error;
-        }
-    }
-
-    async generateSvgNarration(questionText: string, answerText: string, analysis: string, svgAnimation: string, language: 'zh' | 'en' = 'zh'): Promise<NarrationSegment[] | null> {
-        const prompt = generateSvgNarrationRequest(questionText, answerText, analysis, svgAnimation, language);
-        logger.info({ provider: 'OpenAI', model: this.model, svgLength: svgAnimation.length }, 'SVG Narration Request');
-
-        try {
-            const response = await withTruncationRetry((maxTokens) => this.openai.chat.completions.create({
-                model: this.model,
-                messages: [
-                    { role: "system", content: prompt.system },
-                    { role: "user", content: prompt.user },
-                ],
-                max_tokens: maxTokens,
-            }), 4096, () => logger.warn('Output truncated by reasoning, retrying with larger max_tokens'), this.model);
-
-            const text = response.choices[0]?.message?.content || '';
-            logger.debug({ rawResponse: text }, 'SVG narration AI raw response');
-
-            if (!text) throw new Error("Empty response from AI");
-            return parseNarration(this.extractTag(text, "narration") || text);
-        } catch (error) {
-            logger.error({ error, stack: error instanceof Error ? error.stack : undefined }, 'Error during SVG narration generation');
-            this.handleError(error);
-            throw error;
-        }
-    }
-
-    private handleError(error: unknown) {
+    protected handleError(error: unknown): void {
         logger.error({ error }, 'OpenAI error');
-        if (error instanceof Error) {
-            if (error.message === AI_OUTPUT_TRUNCATED || error.message.startsWith('AI_RESPONSE_ERROR:')) {
-                throw error;
-            }
-            const msg = error.message.toLowerCase();
-            if (msg.includes('fetch failed') || msg.includes('network') || msg.includes('connect')) {
-                throw new Error("AI_CONNECTION_FAILED", { cause: error });
-            }
-            // 超时错误 (包括 408 Request Timeout)
-            if (msg.includes('timeout') || msg.includes('timed out') || msg.includes('aborted') || msg.includes('408')) {
-                throw new Error("AI_TIMEOUT_ERROR", { cause: error });
-            }
-            // 配额/频率限制错误
-            if (msg.includes('quota') || msg.includes('额度') || msg.includes('rate limit') || msg.includes('429') || msg.includes('too many')) {
-                throw new Error("AI_QUOTA_EXCEEDED", { cause: error });
-            }
-            // 权限/403 错误
-            if (msg.includes('403') || msg.includes('forbidden') || msg.includes('permission')) {
-                throw new Error("AI_PERMISSION_DENIED", { cause: error });
-            }
-            // 资源不存在/404 错误
-            if (msg.includes('404') || msg.includes('not found') || msg.includes('does not exist')) {
-                throw new Error("AI_NOT_FOUND", { cause: error });
-            }
-            // 服务器错误 (500/502/503/504)
-            if (msg.includes('500') || msg.includes('502') || msg.includes('503') || msg.includes('504') ||
-                msg.includes('无可用') || msg.includes('overloaded') || msg.includes('unavailable')) {
-                throw new Error("AI_SERVICE_UNAVAILABLE", { cause: error });
-            }
-            if (msg.includes('invalid json') || msg.includes('parse')) {
-                throw new Error("AI_RESPONSE_ERROR", { cause: error });
-            }
-            if (msg.includes('api key') || msg.includes('unauthorized') || msg.includes('401')) {
-                throw new Error("AI_AUTH_ERROR", { cause: error });
-            }
+        // 已经归类的错误码原样透传，避免再次归类时丢失（如 AI_AUTH_ERROR 被当成未知错误）
+        if (error instanceof Error && (error.message === AI_OUTPUT_TRUNCATED || isAIErrorCode(error.message))) {
+            throw error;
         }
-        throw new Error("AI_UNKNOWN_ERROR", { cause: error });
+        // 与各渠道共用同一套归类规则：网络中断、空正文、标签缺失等不再落到未知错误
+        const code = parseErrorCode(error);
+        throw new Error(code, { cause: error });
     }
 }
-

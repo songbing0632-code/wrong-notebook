@@ -1,12 +1,14 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
+import type { ReactNode } from "react";
 import { Loader2, RefreshCw, Save } from "lucide-react";
 import { GeogebraDraft } from "@/components/correction-editor/geogebra-draft";
 import { MetaFields } from "@/components/correction-editor/meta-fields";
 import { MistakeFields } from "@/components/correction-editor/mistake-fields";
 import { PreviewPanel } from "@/components/correction-editor/preview-panel";
 import { MarkdownEditor } from "@/components/markdown-editor";
+import { PinyinToolbar } from "@/components/pinyin-toolbar";
 import { TagInput } from "@/components/tag-input";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -14,33 +16,47 @@ import { Label } from "@/components/ui/label";
 import { useLanguage } from "@/contexts/LanguageContext";
 import { useTimeZone } from "@/contexts/TimeZoneContext";
 import { apiClient } from "@/lib/api-client";
+import { getDefaultPaperLevelKey } from "@/lib/constants/paper-level";
 import { toast } from "@/lib/feedback";
 import { frontendLogger } from "@/lib/frontend-logger";
-import { getFixedQuestionGrade } from "@/lib/question-grade";
-import { inferSubjectFromName } from "@/lib/knowledge-tags";
-import { normalizeMistakeStatusForSave } from "@/lib/mistake-status";
-import { usePaperGroups } from "@/lib/use-paper-groups";
-import { getReanswerErrorMessage } from "@/lib/reanswer-error";
-import { buildReanswerRequestBody } from "@/lib/reanswer-request";
-import type { CorrectionDraft } from "@/components/correction-editor/types";
+import { getFixedQuestionGrade } from "@/lib/question/question-grade";
+import { inferSubjectFromName } from "@/lib/tags/knowledge-tags";
+import { normalizeMistakeStatusForSave } from "@/lib/question/mistake-status";
+import { usePaperGroups } from "@/lib/hooks/use-paper-groups";
+import { getReanswerErrorMessage } from "@/lib/question/reanswer-error";
+import { buildReanswerRequestBody } from "@/lib/question/reanswer-request";
+import { cn } from "@/lib/utils";
+import type { CorrectionDraft, UpdateDraft } from "@/components/correction-editor/types";
 import type { ReanswerQuestionResult } from "@/lib/ai/types";
 import type { Notebook, UserProfile } from "@/types/api";
 
 interface CorrectionEditorProps {
     initialData: CorrectionDraft;
     onSave: (data: CorrectionDraft) => Promise<void>;
+    /** 连续校对场景：保存后直接进入下一道待校对题目 */
+    onSaveAndNext?: (data: CorrectionDraft) => Promise<void>;
     onCancel: () => void;
+    /** 放弃（删除）这道待校对的题；提供时显示放弃入口 */
+    onDiscard?: () => void;
     imagePreview?: string | null;
     initialSubjectId?: string;
     aiTimeout?: number;
+    /** 配图工具区：按当前草稿渲染在预览区配图下方；未传时校对页行为不变 */
+    figureTools?: (data: CorrectionDraft, update: UpdateDraft) => ReactNode;
 }
 
 /** AI 识别后的校对页：左侧编辑，右侧预览，确认后保存到错题本 */
-export function CorrectionEditor({ initialData, onSave, onCancel, imagePreview, initialSubjectId, aiTimeout }: CorrectionEditorProps) {
+export function CorrectionEditor({ initialData, onSave, onSaveAndNext, onCancel, onDiscard, imagePreview, initialSubjectId, aiTimeout, figureTools }: CorrectionEditorProps) {
     const { timeZone } = useTimeZone();
     const { t, language } = useLanguage();
+    // 「按原样入库」路径用占位空格通过 ParsedQuestionSchema 的 min(1) 校验，此处还原为空串，
+    // 与手工录入留空时的编辑体验一致
+    const blankToEmpty = (text: string) => (text.trim() ? text : "");
+    const [tabletPane, setTabletPane] = useState<"edit" | "preview">("edit");
     const [data, setData] = useState<CorrectionDraft>({
         ...initialData,
+        answerText: blankToEmpty(initialData.answerText),
+        analysis: blankToEmpty(initialData.analysis),
         wrongAnswerText: initialData.wrongAnswerText || "",
         mistakeAnalysis: initialData.mistakeAnalysis || "",
         mistakeStatus: initialData.mistakeStatus || "unknown",
@@ -48,18 +64,27 @@ export function CorrectionEditor({ initialData, onSave, onCancel, imagePreview, 
         gradeSemester: initialData.gradeSemester || "",
     });
     const gradeEdited = useRef(false);
+    const questionTextRef = useRef<HTMLTextAreaElement>(null);
+    // 校对页内容尚未入库，刷新或关闭前提示，避免误丢已校对内容
+    useEffect(() => {
+        const handler = (event: BeforeUnloadEvent) => {
+            event.preventDefault();
+            event.returnValue = "";
+        };
+        window.addEventListener("beforeunload", handler);
+        return () => window.removeEventListener("beforeunload", handler);
+    }, []);
     const update = (fields: Partial<CorrectionDraft>) => {
         if ('gradeSemester' in fields) gradeEdited.current = true;
         setData(prev => ({ ...prev, ...fields }));
     };
-    // 未手工选卷时随星级更新默认值，手工选择后优先保留。
+    // 配图工具在渲染期接收更新函数；不读取 gradeEdited ref，避免渲染期访问 ref
+    const updateFigure = (fields: Partial<CorrectionDraft>) => setData(prev => ({ ...prev, ...fields }));
+    // 显示按星级建议的分组；未手工选卷时，保存由服务端按最新分组状态决定。
     const { groups: paperGroups } = usePaperGroups();
-    const defaultPaperLevelId = (() => {
-        if (data.paperLevel) return data.paperLevel;
-        const key = typeof data.difficultyStars === "number" && data.difficultyStars >= 4 ? "b" : "a";
-        return paperGroups.find((g) => g.key === key && g.isActive)?.id || "";
-    })();
-    const paperLevel = data.paperLevel ?? defaultPaperLevelId;
+    const defaultPaperLevelKey = getDefaultPaperLevelKey(data.difficultyStars);
+    const paperLevel = data.paperLevel || (defaultPaperLevelKey
+        ? paperGroups.find((group) => group.key === defaultPaperLevelKey && group.isActive)?.id : undefined) || "";
     const [isReanswering, setIsReanswering] = useState(false);
     const [isSaving, setIsSaving] = useState(false);
     // GeoGebra 动态演示默认关闭，用户在设置中开启后才显示
@@ -115,6 +140,8 @@ export function CorrectionEditor({ initialData, onSave, onCancel, imagePreview, 
                 mistakeStatus: normalizeMistakeStatusForSave(result.mistakeStatus, result.wrongAnswerText),
                 // 重新解题给出星级时更新，否则保留原星级
                 difficultyStars: result.difficultyStars ?? prev.difficultyStars,
+                // 重新解题给出题型时更新，否则保留原题型
+                questionType: result.questionType ?? prev.questionType,
             }));
             toast.success(t.editor.reanswerSuccess || '✅ Answer and analysis updated!');
         } catch (error) {
@@ -125,7 +152,7 @@ export function CorrectionEditor({ initialData, onSave, onCancel, imagePreview, 
         }
     };
 
-    const handleSave = async () => {
+    const submitSave = async (handler: (draft: CorrectionDraft) => Promise<void>) => {
         if (!data.subjectId) {
             toast.warning(t.editor.messages?.selectNotebook || "Please select a notebook");
             return;
@@ -133,33 +160,70 @@ export function CorrectionEditor({ initialData, onSave, onCancel, imagePreview, 
         if (isSaving) return; // 防止重复点击
         setIsSaving(true);
         try {
-            await onSave({ ...data, paperLevel, mistakeStatus: normalizeMistakeStatusForSave(data.mistakeStatus, data.wrongAnswerText) });
+            await handler({ ...data, paperLevel: data.paperLevel || undefined, mistakeStatus: normalizeMistakeStatusForSave(data.mistakeStatus, data.wrongAnswerText) });
         } finally {
             setIsSaving(false);
         }
     };
 
+    const handleSave = () => submitSave(onSave);
+    const handleSaveAndNext = () => (onSaveAndNext ? submitSave(onSaveAndNext) : Promise.resolve());
+
     const markdownPlaceholder = t.editor.placeholder || "Supports Markdown and LaTeX...";
     const tagSubject = inferSubjectFromName(notebooks.find(n => n.id === data.subjectId)?.name || null) || inferSubjectFromName(data.subject || null) || undefined;
 
     return (
-        <div className="space-y-6">
-            <div className="flex items-center justify-between">
+        <div className="space-y-6 pb-24 lg:pb-0">
+            <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-2xl font-bold">{t.editor.title}</h2>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
+                    {onDiscard && (
+                        <Button variant="ghost" onClick={onDiscard} disabled={isSaving}>
+                            {t.editor.discard}
+                        </Button>
+                    )}
                     <Button variant="outline" onClick={onCancel}>
                         {t.editor.cancel}
                     </Button>
-                    <Button onClick={handleSave} disabled={isSaving}>
+                    <Button variant={onSaveAndNext ? "outline" : "default"} onClick={handleSave} disabled={isSaving}>
                         {isSaving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}
                         {isSaving ? (t.common?.pleaseWait || "Please wait...") : t.editor.save}
                     </Button>
+                    {onSaveAndNext && (
+                        <Button onClick={handleSaveAndNext} disabled={isSaving}>
+                            {isSaving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}
+                            {isSaving ? (t.common?.pleaseWait || "Please wait...") : t.editor.saveAndNext}
+                        </Button>
+                    )}
                 </div>
+            </div>
+
+            <div className="flex items-center gap-1 rounded-lg bg-muted p-1 lg:hidden" role="tablist" aria-label={t.editor.editPreviewTabs}>
+                <button
+                    type="button"
+                    role="tab"
+                    aria-selected={tabletPane === "edit"}
+                    aria-controls="correction-edit-pane"
+                    onClick={() => setTabletPane("edit")}
+                    className={cn("flex-1 rounded-md px-3 py-1.5 text-sm font-medium transition-colors", tabletPane === "edit" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground")}
+                >
+                    {t.editor.editPane}
+                </button>
+                <button
+                    type="button"
+                    role="tab"
+                    aria-selected={tabletPane === "preview"}
+                    aria-controls="correction-preview-pane"
+                    onClick={() => setTabletPane("preview")}
+                    className={cn("flex-1 rounded-md px-3 py-1.5 text-sm font-medium transition-colors", tabletPane === "preview" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground")}
+                >
+                    {t.editor.previewPane}
+                </button>
             </div>
 
             <div className="grid gap-6 lg:grid-cols-2">
                 {/* 左侧：编辑区 */}
-                <div className="space-y-6">
+                <div id="correction-edit-pane" className={cn("space-y-6", tabletPane === "preview" && "hidden lg:block")}>
                     {imagePreview && (
                         <Card>
                             <CardContent className="p-4">
@@ -175,8 +239,15 @@ export function CorrectionEditor({ initialData, onSave, onCancel, imagePreview, 
                         <MarkdownEditor
                             value={data.questionText}
                             onChange={(questionText) => update({ questionText })}
-                            className="min-h-[150px] font-mono text-sm"
+                            textareaRef={questionTextRef}
+                            className="min-h-[150px] font-mono text-base md:text-sm"
                             placeholder={markdownPlaceholder}
+                        />
+                        <PinyinToolbar
+                            value={data.questionText}
+                            onChange={(questionText) => update({ questionText })}
+                            textareaRef={questionTextRef}
+                            subject={tagSubject}
                         />
                         <Button
                             variant="default"
@@ -213,21 +284,45 @@ export function CorrectionEditor({ initialData, onSave, onCancel, imagePreview, 
 
                     <div className="space-y-2">
                         <Label>{t.editor.answer}</Label>
-                        <MarkdownEditor value={data.answerText} onChange={(answerText) => update({ answerText })} className="min-h-[100px] font-mono text-sm" placeholder={markdownPlaceholder} />
+                        <MarkdownEditor value={data.answerText} onChange={(answerText) => update({ answerText })} className="min-h-[100px] font-mono text-base md:text-sm" placeholder={markdownPlaceholder} />
                     </div>
 
                     <div className="space-y-2">
                         <Label>{t.editor.analysis}</Label>
-                        <MarkdownEditor value={data.analysis} onChange={(analysis) => update({ analysis })} className="min-h-[200px] font-mono text-sm" placeholder={markdownPlaceholder} />
+                        <MarkdownEditor value={data.analysis} onChange={(analysis) => update({ analysis })} className="min-h-[200px] font-mono text-base md:text-sm" placeholder={markdownPlaceholder} />
                     </div>
 
                     <MistakeFields data={data} onChange={update} />
                 </div>
 
                 {/* 右侧：预览区 */}
-                <PreviewPanel data={data}>
-                    {geogebraEnabled && <GeogebraDraft data={data} onChange={update} />}
-                </PreviewPanel>
+                <div id="correction-preview-pane" className={cn(tabletPane === "edit" && "hidden lg:block")}>
+                    <PreviewPanel data={data} figureTools={figureTools?.(data, updateFigure)}>
+                        {geogebraEnabled && <GeogebraDraft data={data} onChange={update} />}
+                    </PreviewPanel>
+                </div>
+            </div>
+
+            {/* 手机端底部固定保存栏，避免长表单滚动后还要回到顶部保存；z-[45] 需高于全局底部导航（z-40）且低于弹窗（z-50） */}
+            <div data-testid="correction-mobile-save-bar" className="fixed inset-x-0 bottom-0 z-[45] flex gap-2 border-t bg-background/95 p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] backdrop-blur lg:hidden">
+                {onDiscard && (
+                    <Button variant="ghost" className="flex-1" onClick={onDiscard} disabled={isSaving}>
+                        {t.editor.discard}
+                    </Button>
+                )}
+                <Button variant="outline" className="flex-1" onClick={onCancel}>
+                    {t.editor.cancel}
+                </Button>
+                <Button variant={onSaveAndNext ? "outline" : "default"} className="flex-1" onClick={handleSave} disabled={isSaving}>
+                    {isSaving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}
+                    {isSaving ? (t.common?.pleaseWait || "Please wait...") : t.editor.save}
+                </Button>
+                {onSaveAndNext && (
+                    <Button className="flex-1" onClick={handleSaveAndNext} disabled={isSaving}>
+                        {isSaving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}
+                        {isSaving ? (t.common?.pleaseWait || "Please wait...") : t.editor.saveAndNext}
+                    </Button>
+                )}
             </div>
         </div>
     );

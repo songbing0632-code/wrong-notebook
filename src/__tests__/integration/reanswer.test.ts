@@ -37,7 +37,13 @@ const scopeMocks = vi.hoisted(() => ({
     findUser: vi.fn(),
     getNotebookCandidateTags: vi.fn(),
 }));
-vi.mock('@/lib/prisma', () => ({ prisma: { subject: { findFirst: scopeMocks.findFirst }, user: { findUnique: scopeMocks.findUser } } }));
+vi.mock('@/lib/prisma', () => ({
+    prisma: {
+        subject: { findFirst: scopeMocks.findFirst },
+        user: { findUnique: scopeMocks.findUser },
+        customQuestionType: { findMany: vi.fn(async () => []) },
+    },
+}));
 vi.mock('@/lib/ai/tag-service', () => ({ getNotebookCandidateTags: scopeMocks.getNotebookCandidateTags }));
 
 // Import after mocks
@@ -50,7 +56,7 @@ describe('/api/reanswer', () => {
 
     describe('POST /api/reanswer (重新回答问题)', () => {
         it.each([['fixed', '四年级上', '四年级上'], ['ai', null, '高二下']] as const)('新文字录入遵循 %s 年级规则', async (gradeRecognitionMode, targetGrade, expectedGrade) => {
-            scopeMocks.findUser.mockResolvedValue({ gradeRecognitionMode, fixedGradeSemester: '四年级上', educationStage: 'junior_high', enrollmentYear: 2025 });
+            scopeMocks.findUser.mockResolvedValue({ id: 'user-1', email: 'user@example.com', role: 'user', isActive: true, gradeRecognitionMode, fixedGradeSemester: '四年级上', educationStage: 'junior_high', enrollmentYear: 2025 });
             mocks.mockAIService.reanswerQuestion.mockResolvedValue({ answerText: '答', analysis: '析', gradeSemester: '高二下' });
             const response = await POST(new Request('http://localhost/api/reanswer', {
                 method: 'POST', body: JSON.stringify({ questionText: '题目', forImport: true }),
@@ -85,6 +91,18 @@ describe('/api/reanswer', () => {
             expect(data.analysis).toContain('移项');
         });
 
+        it('前端提交的空值（subjectId、subject 等为 null）不被参数校验拒绝', async () => {
+            mocks.mockAIService.reanswerQuestion.mockResolvedValue({ answerText: 'x = 3', analysis: '移项', knowledgePoints: [] });
+
+            const response = await POST(new Request('http://localhost/api/reanswer', {
+                method: 'POST',
+                body: JSON.stringify({ questionText: '求解 x + 2 = 5', language: 'zh', subject: null, subjectId: null, gradeSemester: null, imageBase64: null }),
+                headers: { 'Content-Type': 'application/json' },
+            }));
+
+            expect(response.status).toBe(200);
+        });
+
         it('应该支持指定学科', async () => {
             const aiResult = {
                 answerText: 'The answer is B',
@@ -112,7 +130,8 @@ describe('/api/reanswer', () => {
                 '英语',
                 undefined,
                 undefined,
-                undefined
+                undefined,
+                { customQuestionTypes: [] }
             );
         });
 
@@ -146,7 +165,8 @@ describe('/api/reanswer', () => {
                 '数学',
                 imageBase64,
                 undefined,
-                undefined
+                undefined,
+                { customQuestionTypes: [] }
             );
         });
 
@@ -176,7 +196,8 @@ describe('/api/reanswer', () => {
                 undefined,
                 undefined,
                 undefined,
-                undefined
+                undefined,
+                { customQuestionTypes: [] }
             );
         });
 
@@ -205,7 +226,8 @@ describe('/api/reanswer', () => {
                 undefined,
                 undefined,
                 undefined,
-                undefined
+                undefined,
+                { customQuestionTypes: [] }
             );
         });
 
@@ -401,7 +423,8 @@ describe('/api/reanswer', () => {
                 '数学',
                 undefined,
                 undefined,
-                undefined
+                undefined,
+                { customQuestionTypes: [] }
             );
         });
 
@@ -460,6 +483,7 @@ describe('/api/reanswer', () => {
     describe('按错题本限定候选知识点', () => {
         it('传入错题本 ID 时，只查当前用户的错题本，并把其学段 + 学科的全部知识点交给 AI', async () => {
             const candidateTags = { subjectName: '数学', tags: ['鸡兔同笼', '植树问题'] };
+            scopeMocks.findUser.mockResolvedValue({ id: 'user-1', email: 'user@example.com', role: 'user', isActive: true });
             scopeMocks.findFirst.mockResolvedValue({ name: '数学', stage: 'primary', subjectKey: 'math' });
             scopeMocks.getNotebookCandidateTags.mockResolvedValue(candidateTags);
             mocks.mockAIService.reanswerQuestion.mockResolvedValue({ answerText: 'a', analysis: 'x', knowledgePoints: [] });
@@ -471,9 +495,9 @@ describe('/api/reanswer', () => {
 
             expect(response.status).toBe(200);
             expect(scopeMocks.findFirst).toHaveBeenCalledWith(expect.objectContaining({
-                where: { id: 'nb-1', user: { email: 'user@example.com' } },
+                where: { id: 'nb-1', userId: 'user-1' },
             }));
-            expect(scopeMocks.getNotebookCandidateTags).toHaveBeenCalledWith({ stage: 'primary', subject: 'math' }, 'default');
+            expect(scopeMocks.getNotebookCandidateTags).toHaveBeenCalledWith({ stage: 'primary', subject: 'math' }, 'default', 'user-1');
             expect(mocks.mockAIService.reanswerQuestion.mock.calls[0][5]).toEqual(candidateTags);
         });
 

@@ -1,9 +1,10 @@
 import { NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma";
-import { authOptions } from "@/lib/auth";
-import { unauthorized, notFound, badRequest, validationError } from "@/lib/api-errors";
+import { runSerializedTransaction } from "@/lib/db-write-queue";
+import { withUser } from "@/lib/api-handler";
+import type { AuthenticatedContext } from "@/lib/api-handler";
+import { notFound, badRequest, validationError } from "@/lib/api-errors";
 import { createLogger } from "@/lib/logger";
 
 const logger = createLogger('api:paper-groups:id');
@@ -14,16 +15,14 @@ const updateSchema = z.object({
     isActive: z.boolean().optional(),
 });
 
-export async function PATCH(
-    req: Request,
-    { params }: { params: Promise<{ id: string }> }
-) {
-    const { id } = await params;
-    const session = await getServerSession(authOptions);
-    if (!session?.user?.email) return unauthorized("Not authenticated");
+type RouteContext = { params: Promise<{ id: string }> };
 
-    const user = await prisma.user.findUnique({ where: { email: session.user.email } });
-    if (!user) return unauthorized("User not found");
+async function handlePatch(
+    req: Request,
+    ctx: AuthenticatedContext & RouteContext
+) {
+    const { user } = ctx;
+    const { id } = await ctx.params;
 
     const group = await prisma.paperGroup.findUnique({ where: { id } });
     if (!group || group.userId !== user.id) return notFound("Group not found");
@@ -54,16 +53,14 @@ export async function PATCH(
     return NextResponse.json(updated);
 }
 
-export async function DELETE(
-    req: Request,
-    { params }: { params: Promise<{ id: string }> }
-) {
-    const { id } = await params;
-    const session = await getServerSession(authOptions);
-    if (!session?.user?.email) return unauthorized("Not authenticated");
+export const PATCH = withUser<RouteContext>(handlePatch);
 
-    const user = await prisma.user.findUnique({ where: { email: session.user.email } });
-    if (!user) return unauthorized("User not found");
+async function handleDelete(
+    req: Request,
+    ctx: AuthenticatedContext & RouteContext
+) {
+    const { user } = ctx;
+    const { id } = await ctx.params;
 
     const group = await prisma.paperGroup.findUnique({ where: { id } });
     if (!group || group.userId !== user.id) return notFound("Group not found");
@@ -80,21 +77,33 @@ export async function DELETE(
         const clear = searchParams.get("clear") === "true";
         const migrateTo = searchParams.get("migrateTo");
 
-        if (clear) {
-            await prisma.errorItem.updateMany({ where: { paperLevel: id }, data: { paperLevel: null } });
-        } else if (migrateTo) {
+        if (!clear && !migrateTo) {
+            return NextResponse.json({ error: "Group has error items", errorItemCount }, { status: 409 });
+        }
+        if (migrateTo === id) {
+            return badRequest("Cannot migrate to the group being deleted");
+        }
+        if (migrateTo) {
             const target = await prisma.paperGroup.findFirst({
                 where: { id: migrateTo, userId: user.id, isActive: true },
             });
             if (!target) return badRequest("Invalid migrateTo group");
-            await prisma.errorItem.updateMany({ where: { paperLevel: id }, data: { paperLevel: migrateTo } });
-        } else {
-            return NextResponse.json({ error: "Group has error items", errorItemCount }, { status: 409 });
         }
-    }
 
-    await prisma.paperGroup.delete({ where: { id } });
+        // 迁移（或清空）与删除同一事务提交：任一失败都不会留下指向已删除分组的题目
+        await runSerializedTransaction(async (tx) => {
+            await tx.errorItem.updateMany({
+                where: { paperLevel: id, userId: user.id },
+                data: { paperLevel: clear ? null : migrateTo },
+            });
+            await tx.paperGroup.delete({ where: { id } });
+        });
+    } else {
+        await prisma.paperGroup.delete({ where: { id } });
+    }
     logger.info({ groupId: id, userId: user.id }, 'Paper group deleted');
 
     return NextResponse.json({ ok: true });
 }
+
+export const DELETE = withUser<RouteContext>(handleDelete);

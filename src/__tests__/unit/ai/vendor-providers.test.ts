@@ -1,5 +1,5 @@
 /**
- * 国产大模型官方渠道测试：默认地址与模型、提供商选择、模型列表和连接测试
+ * 兼容渠道预设与 Chat Completions 渠道测试
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { NextRequest } from 'next/server';
@@ -10,51 +10,68 @@ const mocks = vi.hoisted(() => ({
     getAppConfig: vi.fn(),
     getServerSession: vi.fn(),
     fetch: vi.fn(),
+    userFindUnique: vi.fn(),
+    dnsLookup: vi.fn(),
 }));
 
-vi.mock('openai', () => ({
-    default: class MockOpenAI {
-        chat = { completions: { create: mocks.create } };
-        constructor(options: { apiKey?: string; baseURL?: string }) {
-            mocks.openaiOptions.push(options);
-        }
-    },
-}));
+vi.mock('node:dns/promises', () => ({ lookup: mocks.dnsLookup }));
+
+vi.mock('openai', async () => {
+    const { sdkMethod } = await import('../../helpers/sdk-response');
+    return {
+        default: class MockOpenAI {
+            chat = { completions: { create: sdkMethod(mocks.create) } };
+            constructor(options: { apiKey?: string; baseURL?: string }) {
+                mocks.openaiOptions.push(options);
+            }
+        },
+    };
+});
 vi.mock('@/lib/logger', () => ({
     createLogger: vi.fn(() => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(), box: vi.fn(), divider: vi.fn() })),
 }));
 vi.mock('@/lib/config', () => ({ getAppConfig: mocks.getAppConfig, getActiveOpenAIConfig: vi.fn() }));
 vi.mock('next-auth', () => ({ getServerSession: mocks.getServerSession }));
 vi.mock('@/lib/auth', () => ({ authOptions: {} }));
+vi.mock('@/lib/prisma', () => ({ prisma: { user: { findUnique: mocks.userFindUnique }, aiCompletion: { create: vi.fn().mockResolvedValue({}) } } }));
 vi.stubGlobal('fetch', mocks.fetch);
 
 import { getAIService } from '@/lib/ai';
-import { VENDOR_PRESETS, VENDOR_PROVIDER_IDS, getVendorName, isVendorProvider, resolveVendorConfig } from '@/lib/ai/vendor-presets';
+import { VENDOR_PRESETS, VENDOR_PROVIDER_IDS, getVendorName, hasDefaultApiKey, isVendorProvider, resolveVendorConfig } from '@/lib/ai/vendor-presets';
 import type { VendorProviderId } from '@/lib/ai/vendor-presets';
 import { POST as listModels } from '@/app/api/ai/models/route';
 import { POST as testConnection } from '@/app/api/ai/test/route';
 
-// 各渠道的官方 OpenAI 兼容地址与默认模型
+// 各渠道的默认 OpenAI 兼容地址与模型
 const EXPECTED: Record<VendorProviderId, { baseUrl: string; model: string }> = {
-    minimax: { baseUrl: 'https://api.minimax.cn/v1', model: 'MiniMax-M3.1-Flash' },
-    glm: { baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-5.3-flash' },
-    deepseek: { baseUrl: 'https://api.deepseek.com', model: 'deepseek-v4-flash' },
+    minimax: { baseUrl: 'https://api.minimax.cn/v1', model: 'DeepSeek-Flash' },
+    glm: { baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-5.4' },
+    deepseek: { baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash' },
     kimi: { baseUrl: 'https://api.moonshot.cn/v1', model: 'kimi-k3.1-pro' },
-    qwen: { baseUrl: 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1', model: 'qwen3.8-max' },
-    stepfun: { baseUrl: 'https://api.stepfun.com/step_plan/v1', model: 'step-5-preview' },
+    qwen: { baseUrl: 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1', model: 'qwen4-max' },
+    stepfun: { baseUrl: 'https://api.stepfun.com/step_plan/v1', model: 'step-5' },
+    mimo: { baseUrl: 'https://api.xiaomimimo.com/v1', model: 'mimo-v2.6-pro' },
+    hunyuan: { baseUrl: 'https://tokenhub.tencentmaas.com/v1', model: 'hy4' },
+    qianfan: { baseUrl: 'https://qianfan.baidubce.com/v2', model: 'ernie-5.1' },
     volcengine: { baseUrl: 'https://ark.cn-beijing.volces.com/api/v3', model: 'doubao-seed-evolving' },
     'volcengine-agent': { baseUrl: 'https://ark.cn-beijing.volces.com/api/plan/v3', model: 'doubao-seed-evolving' },
     'volcengine-coding': { baseUrl: 'https://ark.cn-beijing.volces.com/api/coding/v3', model: 'doubao-seed-evolving' },
     'volcengine-free': { baseUrl: 'https://ark.cn-beijing.volces.com/api/v3', model: 'doubao-seed-evolving' },
+    siliconflow: { baseUrl: 'https://api.siliconflow.cn/v1', model: 'THUDM/GLM-Z1-9B-0414' },
+    'siliconflow-global': { baseUrl: 'https://api.siliconflow.com/v1', model: 'Qwen/Qwen3-VL-8B-Instruct' },
+    ollama: { baseUrl: 'http://localhost:11434/v1', model: 'qwen3-vl:8b' },
+    'openai-responses': { baseUrl: 'https://api.openai.com/v1', model: 'gpt-6.2-sol' },
+    xai: { baseUrl: 'https://api.x.ai/v1', model: 'grok-4.7' },
+    openrouter: { baseUrl: 'https://openrouter.ai/api/v1', model: 'openrouter/auto' },
 };
 
-const adminSession = { user: { id: 'admin-1', role: 'admin' }, expires: '2099-01-01' };
+const adminSession = { user: { id: 'admin-1', email: 'admin@localhost', role: 'admin' }, expires: '2099-01-01' };
 
 function post(url: string, body: unknown): NextRequest {
     return new NextRequest(url, { method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } });
 }
 
-describe('国产大模型渠道预设', () => {
+describe('兼容渠道预设', () => {
     it('预设与期望的渠道一致', () => {
         expect([...VENDOR_PROVIDER_IDS].sort()).toEqual(Object.keys(EXPECTED).sort());
     });
@@ -66,6 +83,8 @@ describe('国产大模型渠道预设', () => {
         }
         expect(getVendorName('volcengine-free', 'en')).toBe('Volcengine (free trial)');
         expect(getVendorName('glm', 'zh')).toBe('智谱 GLM');
+        expect(getVendorName('siliconflow', 'zh')).toBe('硅基流动 SiliconFlow');
+        expect(getVendorName('siliconflow-global', 'en')).toBe('SiliconFlow (international)');
     });
 
     it('只识别已知渠道', () => {
@@ -75,11 +94,13 @@ describe('国产大模型渠道预设', () => {
     });
 });
 
-describe.each(VENDOR_PROVIDER_IDS)('%s 渠道', (id) => {
+describe.each(VENDOR_PROVIDER_IDS.filter((id) => id !== 'openai-responses'))('%s 渠道', (id) => {
     beforeEach(() => {
         vi.clearAllMocks();
         mocks.openaiOptions.length = 0;
         mocks.getServerSession.mockResolvedValue(adminSession);
+        mocks.userFindUnique.mockResolvedValue({ id: 'admin-1', role: 'admin' });
+        mocks.dnsLookup.mockResolvedValue([{ address: '93.184.216.34', family: 4 }]);
     });
 
     it('默认使用官方地址与最新模型', () => {
@@ -93,7 +114,7 @@ describe.each(VENDOR_PROVIDER_IDS)('%s 渠道', (id) => {
         mocks.getAppConfig.mockReturnValue({ aiProvider: id, [id]: { apiKey: 'vendor-key' } });
         mocks.create.mockResolvedValue({ choices: [{ message: { content: '{"tags": ["加法"], "difficultyStars": 1}' }, finish_reason: 'stop' }] });
 
-        const service = getAIService();
+        const service = await getAIService({ userId: 'u1', kind: 'retag' });
         await service.suggestKnowledgeTags({ questionText: '1+1=?', subject: '数学', allowedTags: ['加法'] });
 
         expect(service.constructor.name).toBe('OpenAIProvider');
@@ -101,9 +122,15 @@ describe.each(VENDOR_PROVIDER_IDS)('%s 渠道', (id) => {
         expect(mocks.create.mock.calls[0][0].model).toBe(EXPECTED[id].model);
     });
 
-    it('未填写 API Key 时报认证错误', () => {
+    it('未填写 API Key：普通渠道报认证错误，本地 Ollama 使用占位 Key', async () => {
         mocks.getAppConfig.mockReturnValue({ aiProvider: id, [id]: {} });
-        expect(() => getAIService()).toThrow('AI_AUTH_ERROR');
+        if (hasDefaultApiKey(id)) {
+            const service = await getAIService({ userId: 'u1', kind: 'retag' });
+            expect(service.constructor.name).toBe('OpenAIProvider');
+            expect(mocks.openaiOptions[0]).toMatchObject({ apiKey: 'ollama' });
+        } else {
+            await expect(getAIService({ userId: 'u1', kind: 'retag' })).rejects.toThrow('AI_AUTH_ERROR');
+        }
     });
 
     it('模型列表默认请求官方地址', async () => {
@@ -113,7 +140,13 @@ describe.each(VENDOR_PROVIDER_IDS)('%s 渠道', (id) => {
         const body = await response.json();
 
         expect(mocks.fetch.mock.calls[0][0]).toBe(`${EXPECTED[id].baseUrl}/models`);
-        expect(body.models).toEqual([{ id: EXPECTED[id].model, name: EXPECTED[id].model, owned_by: id }]);
+        expect(body.models).toHaveLength(1);
+        expect(body.models[0]).toMatchObject({ id: EXPECTED[id].model, name: EXPECTED[id].model, owned_by: id, thinking: expect.any(Boolean) });
+        if (body.models[0].thinking) {
+            expect(body.models[0].thinkingLevels.length).toBeGreaterThan(0);
+        } else {
+            expect(body.models[0]).not.toHaveProperty('thinkingLevels');
+        }
     });
 
     it('连接测试未填写模型时报告默认模型', async () => {

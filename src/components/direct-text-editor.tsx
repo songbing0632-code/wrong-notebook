@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -8,12 +8,13 @@ import { Label } from "@/components/ui/label";
 import { Save, Loader2, Eye, Edit3, PenLine, RotateCcw } from "lucide-react";
 import { useLanguage } from "@/contexts/LanguageContext";
 import { MarkdownRenderer } from "@/components/markdown-renderer";
+import { PinyinToolbar } from "@/components/pinyin-toolbar";
 import { TagInput } from "@/components/tag-input";
 import { NotebookSelector } from "@/components/notebook-selector";
 import { PaperGroupSelect } from "@/components/paper-group-select";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { inferSubjectFromName } from "@/lib/knowledge-tags";
-import type { MistakeStatus } from "@/lib/mistake-status";
+import { inferSubjectFromName } from "@/lib/tags/knowledge-tags";
+import type { MistakeStatus } from "@/lib/question/mistake-status";
 import { toast } from "@/lib/feedback";
 
 interface DirectTextEditorProps {
@@ -45,6 +46,7 @@ export function DirectTextEditor({ onSubmit, defaultNotebookId, defaultNotebookN
     const [mistakeAnalysis, setMistakeAnalysis] = useState("");
     const [mistakeStatus, setMistakeStatus] = useState<MistakeStatus>("unknown");
     const [knowledgePoints, setKnowledgePoints] = useState<string[]>([]);
+    const questionTextRef = useRef<HTMLTextAreaElement>(null);
     const [subjectId, setSubjectId] = useState(defaultNotebookId || "");
     const [gradeSemester, setGradeSemester] = useState("");
     const [paperLevel, setPaperLevel] = useState("");
@@ -137,7 +139,7 @@ export function DirectTextEditor({ onSubmit, defaultNotebookId, defaultNotebookN
 
     return (
         <Card className="rounded-2xl">
-            <CardContent className="p-6 space-y-5">
+            <CardContent className="p-4 sm:p-6 space-y-5">
                 {/* Header */}
                 <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2 text-muted-foreground">
@@ -174,12 +176,12 @@ export function DirectTextEditor({ onSubmit, defaultNotebookId, defaultNotebookN
                             value={gradeSemester}
                             onChange={(e) => setGradeSemester(e.target.value)}
                             placeholder={t.directEntry.gradeSemesterPlaceholder}
-                            className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+                            className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-base md:text-sm"
                         />
                     </div>
                     <div className="space-y-2">
                         <Label>{t.editor?.paperLevel || "Paper Level"}</Label>
-                        <PaperGroupSelect value={paperLevel} onChange={setPaperLevel} />
+                        <PaperGroupSelect value={paperLevel} onChange={setPaperLevel} allowUnspecified />
                     </div>
                 </div>
 
@@ -218,14 +220,25 @@ export function DirectTextEditor({ onSubmit, defaultNotebookId, defaultNotebookN
                                 <MarkdownRenderer content={field.value} />
                             </div>
                         ) : (
+                            <>
                             <Textarea
+                                ref={field.key === "question" ? questionTextRef : undefined}
                                 value={field.value}
                                 onChange={(e) => field.setter(e.target.value)}
                                 onKeyDown={handleKeyDown}
                                 placeholder={field.placeholder}
-                                className={`${field.minHeight} font-mono text-sm resize-y`}
+                                className={`${field.minHeight} font-mono text-base md:text-sm resize-y`}
                                 disabled={isSaving}
                             />
+                            {field.key === "question" && (
+                                <PinyinToolbar
+                                    value={field.value}
+                                    onChange={field.setter}
+                                    textareaRef={questionTextRef}
+                                    subject={inferSubjectFromName(defaultNotebookName || null)}
+                                />
+                            )}
+                            </>
                         )}
                     </div>
                 ))}
@@ -237,7 +250,7 @@ export function DirectTextEditor({ onSubmit, defaultNotebookId, defaultNotebookN
                         value={mistakeStatus}
                         onValueChange={(val) => setMistakeStatus(val as MistakeStatus)}
                     >
-                        <SelectTrigger className="w-[200px]">
+                        <SelectTrigger className="w-full sm:w-[200px]">
                             <SelectValue />
                         </SelectTrigger>
                         <SelectContent>

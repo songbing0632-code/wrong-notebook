@@ -2,9 +2,14 @@
  * 云端语音合成：MiniMax（T2A v2）、千问（百炼 Qwen-Audio-TTS）、智谱 GLM-TTS、阶跃星辰与火山引擎豆包语音，均返回单声道 PCM 采样。
  * API Key 复用「AI 设置」中对应国产大模型渠道的配置；火山引擎豆包语音使用语音设置中单独填写的 Key。
  */
+
+import "server-only";
+
 import crypto from "crypto";
 import { resolveVendorConfig } from "@/lib/ai/vendor-presets";
 import type { VendorConfig } from "@/lib/ai/vendor-presets";
+import { assertSafeExternalUrl } from "@/lib/outbound-url";
+import { readResponseBufferLimited } from "@/lib/response-limit";
 import { CLOUD_TTS_DEFAULTS, VOICE_STYLE_INSTRUCTION, defaultTtsEndpoint, hasOwnTtsApiKey, usesStyleInstruction } from "./constants";
 import type { CloudTtsProvider, CloudTtsSettings } from "./constants";
 import { parseWav, pcm16ToFloat } from "./wav";
@@ -12,6 +17,8 @@ import type { PcmAudio } from "./wav";
 
 const SAMPLE_RATE = 24000;
 const REQUEST_TIMEOUT_MS = 90_000;
+/** 千问返回的音频下载上限，避免上游超大响应耗尽内存 */
+export const MAX_QWEN_AUDIO_BYTES = 20 * 1024 * 1024;
 
 /** 合成失败：code 供前端区分未配置和服务商报错 */
 export class TtsError extends Error {
@@ -121,10 +128,19 @@ async function synthesizeQwen(text: string, settings: ResolvedTtsSettings): Prom
     if (!audio?.url) {
         throw new TtsError('TTS_PROVIDER_ERROR', `Qwen ${data?.code ?? 'error'}: ${data?.message ?? 'no audio'}`);
     }
-    // 非流式只返回音频地址（24 小时有效），立即下载
-    const res = await fetch(audio.url, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+    // 非流式只返回音频地址（24 小时有效），立即下载；同源地址按配置的端点信任，其余拒绝内网与元数据地址
+    const endpointOrigin = (() => {
+        try { return new URL(settings.endpoint).origin; } catch { return null; }
+    })();
+    try {
+        await assertSafeExternalUrl(audio.url, { trustedOrigins: endpointOrigin ? [endpointOrigin] : [] });
+    } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new TtsError('TTS_PROVIDER_ERROR', `Qwen audio URL: ${message}`);
+    }
+    const res = await fetch(audio.url, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS), redirect: 'error' });
     if (!res.ok) throw new TtsError('TTS_PROVIDER_ERROR', `Qwen audio download HTTP ${res.status}`);
-    return parseWav(Buffer.from(await res.arrayBuffer()));
+    return parseWav(await readResponseBufferLimited(res, MAX_QWEN_AUDIO_BYTES));
 }
 
 /** 智谱 GLM-TTS：OpenAI 风格的 /audio/speech，直接返回 WAV 音频 */

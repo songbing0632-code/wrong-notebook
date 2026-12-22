@@ -5,10 +5,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
     clearFinishedBackgroundTasks,
     describeQuestion,
+    findRunningTask,
     FINISHED_TASK_TTL_MS,
     flushBackgroundTasksForTest,
     listBackgroundTasks,
     resetBackgroundTasksForTest,
+    reserveBackgroundTask,
+    runReservedTask,
     SERVER_RESTARTED,
     startBackgroundTask,
     trackBackgroundTask,
@@ -76,6 +79,68 @@ describe('后台事务登记', () => {
     });
 });
 
+describe('按目标防重复（reserveBackgroundTask）', () => {
+    const target = 'import-batch:abc:fix-text';
+
+    it('同一用户同一 target 已有 running 任务时返回 null，同步调用两次只有一个成功', () => {
+        const first = reserveBackgroundTask({ userId: 'u1', kind: 'fix_text', target });
+        const second = reserveBackgroundTask({ userId: 'u1', kind: 'fix_text', target });
+        expect(first).not.toBeNull();
+        expect(second).toBeNull();
+        expect(listBackgroundTasks('u1')).toHaveLength(1);
+        expect(listBackgroundTasks('u1')[0].target).toBe(target);
+    });
+
+    it('不同用户、不同 target 互不影响', () => {
+        expect(reserveBackgroundTask({ userId: 'u1', kind: 'fix_text', target })).not.toBeNull();
+        expect(reserveBackgroundTask({ userId: 'u2', kind: 'fix_text', target })).not.toBeNull();
+        expect(reserveBackgroundTask({ userId: 'u1', kind: 'fix_text', target: 'import-batch:other:fix-text' })).not.toBeNull();
+        expect(listBackgroundTasks('u1')).toHaveLength(2);
+    });
+
+    it('cancel 后撤下预占，可再次预占，不留下记录', () => {
+        const handle = reserveBackgroundTask({ userId: 'u1', kind: 'fix_text', target });
+        expect(handle).not.toBeNull();
+        handle!.cancel();
+        expect(listBackgroundTasks('u1')).toHaveLength(0);
+        expect(findRunningTask('u1', target)).toBeNull();
+        expect(reserveBackgroundTask({ userId: 'u1', kind: 'fix_text', target })).not.toBeNull();
+    });
+
+    it('任务结束后可再次预占同一 target', async () => {
+        const first = reserveBackgroundTask({ userId: 'u1', kind: 'fix_text', target });
+        expect(first).not.toBeNull();
+        await runReservedTask(first!, async () => 'ok');
+        expect(findRunningTask('u1', target)).toBeNull();
+        const second = reserveBackgroundTask({ userId: 'u1', kind: 'fix_text', target });
+        expect(second).not.toBeNull();
+        expect(second!.id).not.toBe(first!.id);
+    });
+
+    it('预占任务失败后可再次预占同一 target', async () => {
+        const first = reserveBackgroundTask({ userId: 'u1', kind: 'fix_text', target });
+        expect(first).not.toBeNull();
+        await expect(runReservedTask(first!, async () => { throw new Error('AI_TIMEOUT_ERROR'); })).rejects.toThrow('AI_TIMEOUT_ERROR');
+        expect(listBackgroundTasks('u1')[0]).toMatchObject({ status: 'failed', error: 'AI_TIMEOUT_ERROR' });
+        expect(findRunningTask('u1', target)).toBeNull();
+        expect(reserveBackgroundTask({ userId: 'u1', kind: 'fix_text', target })).not.toBeNull();
+    });
+
+    it('cancel 后 succeed/fail 不再生效', () => {
+        const handle = reserveBackgroundTask({ userId: 'u1', kind: 'fix_text', target });
+        expect(handle).not.toBeNull();
+        handle!.cancel();
+        handle!.succeed();
+        expect(listBackgroundTasks('u1')).toHaveLength(0);
+    });
+
+    it('startBackgroundTask 与 trackBackgroundTask 也能带 target 并出现在列表中', () => {
+        startBackgroundTask({ userId: 'u1', kind: 'fix_text', target: 'import-batch:x:fix-text' }).succeed();
+        const listed = listBackgroundTasks('u1');
+        expect(listed[0].target).toBe('import-batch:x:fix-text');
+    });
+});
+
 describe('后台事务持久化', () => {
     let directory: string;
     let file: string;
@@ -95,7 +160,7 @@ describe('后台事务持久化', () => {
         done.succeed();
         const batch = startBackgroundTask({ userId: 'u1', kind: 'retag_notebook', subject: '进行中', total: 5 });
         batch.setProgress(2, 5, 0);
-        flushBackgroundTasksForTest();
+        await flushBackgroundTasksForTest();
 
         // 模拟服务重启：内存清空后从文件重新读取
         resetBackgroundTasksForTest({ file });
@@ -108,16 +173,16 @@ describe('后台事务持久化', () => {
         expect(listBackgroundTasks('u2')).toEqual([]);
     });
 
-    it('清除已结束的事务后写盘，重启后不再出现', () => {
+    it('清除已结束的事务后写盘，重启后不再出现', async () => {
         startBackgroundTask({ userId: 'u1', kind: 'reanswer' }).succeed();
         clearFinishedBackgroundTasks('u1');
-        flushBackgroundTasksForTest();
+        await flushBackgroundTasksForTest();
 
         resetBackgroundTasksForTest({ file });
         expect(listBackgroundTasks('u1')).toEqual([]);
     });
 
-    it('变化后延迟合并写盘', () => {
+    it('变化后延迟合并异步写盘', async () => {
         vi.useFakeTimers();
         const task = startBackgroundTask({ userId: 'u1', kind: 'retag_notebook', total: 3 });
         task.setProgress(1);
@@ -125,6 +190,7 @@ describe('后台事务持久化', () => {
         expect(existsSync(file)).toBe(false);
 
         vi.advanceTimersByTime(1000);
+        await flushBackgroundTasksForTest();
         expect(JSON.parse(readFileSync(file, 'utf8'))[0]).toMatchObject({ userId: 'u1', progress: { done: 2, total: 3 } });
     });
 
@@ -143,5 +209,23 @@ describe('后台事务持久化', () => {
         writeFileSync(file, JSON.stringify([{ id: 'old', userId: 'u1', kind: 'reanswer', status: 'succeeded', startedAt: old, finishedAt: old, subject: null, progress: null, error: null, link: null }]));
         resetBackgroundTasksForTest({ file });
         expect(listBackgroundTasks('u1')).toEqual([]);
+    });
+
+    it('单用户已结束事务超过上限时只保留最新记录', async () => {
+        vi.useFakeTimers();
+        for (let i = 0; i < 36; i++) {
+            startBackgroundTask({ userId: 'u1', kind: 'reanswer', subject: `t${i}` }).succeed();
+            vi.advanceTimersByTime(1);
+        }
+        // 另一个用户的记录不受影响
+        startBackgroundTask({ userId: 'u2', kind: 'reanswer', subject: 'other' }).succeed();
+        await flushBackgroundTasksForTest();
+
+        const saved = JSON.parse(readFileSync(file, 'utf8')) as Array<{ userId: string; subject: string; finishedAt: string | null }>;
+        const u1 = saved.filter((task) => task.userId === 'u1' && task.finishedAt);
+        expect(u1).toHaveLength(30);
+        expect(u1.map((task) => task.subject)).toContain('t35');
+        expect(u1.map((task) => task.subject)).not.toContain('t5');
+        expect(saved.filter((task) => task.userId === 'u2')).toHaveLength(1);
     });
 });

@@ -1,25 +1,23 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { authOptions } from "@/lib/auth";
-import { getServerSession } from "next-auth";
-import { unauthorized, internalError } from "@/lib/api-errors";
+import { internalError } from "@/lib/api-errors";
+import { withUser } from "@/lib/api-handler";
+import type { AuthenticatedContext } from "@/lib/api-handler";
 import { createLogger } from "@/lib/logger";
 
 const logger = createLogger('api:error-items:clear');
 
-export async function DELETE() {
-    const session = await getServerSession(authOptions);
-
-    if (!session || !session.user) {
-        return unauthorized();
-    }
-
-    const userId = session.user.id;
-
+export const DELETE = withUser(async (_req: Request, { user }: AuthenticatedContext) => {
     try {
-        // Delete all error items for this user
+        // 清空自有数据：无错题本的自己的题，以及自己错题本中的全部题目（含成员录入的题）；
+        // 成员录入到他人错题本的题归该错题本所有，不在此清空
         await prisma.errorItem.deleteMany({
-            where: { userId }
+            where: {
+                OR: [
+                    { userId: user.id, subjectId: null },
+                    { subject: { userId: user.id } },
+                ],
+            },
         });
 
         return NextResponse.json({ message: "Error data cleared successfully" });
@@ -27,4 +25,4 @@ export async function DELETE() {
         logger.error({ error }, 'Error clearing error data');
         return internalError("Failed to clear error data");
     }
-}
+});

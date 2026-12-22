@@ -1,27 +1,47 @@
 import { NextResponse } from "next/server";
 import { compare } from "bcryptjs";
+import { timingSafeEqual } from "node:crypto";
+import { z } from "zod";
 import { prisma } from "@/lib/prisma";
 import { createLogger } from "@/lib/logger";
 import { startBackgroundTask } from "@/lib/background-tasks";
 import type { BackgroundTaskHandle } from "@/lib/background-tasks";
-import { createErrorResponse, ErrorCode } from "@/lib/api-errors";
-import { prepareImportGrade } from "@/lib/import-question-grade";
-import { needsQuestionGradeRecognition } from "@/lib/question-grade";
-import { inferSubjectFromName } from "@/lib/knowledge-tags";
-import { findParentTagIdForGrade } from "@/lib/tag-recognition";
-import { generateUniqueShortId } from "@/lib/short-id";
-import { scheduleMasteryEvaluation } from "@/lib/mastery";
-import { findDuplicateQuestion, recordDuplicateQuestion, runQuestionImportTransaction } from "@/lib/question-deduplication";
+import { badRequest, createErrorResponse, ErrorCode, tooManyRequests } from "@/lib/api-errors";
+import { importSchema, saveQuestion } from "@/lib/question/question-save";
 import { parseDifficultyStars } from "@/lib/ai/schema";
-import { getDefaultPaperLevelGroupId, ensureDefaultPaperGroups } from "@/lib/paper-level";
+import { isAiRejectionCode } from "@/lib/ai-limit-message";
 import { getErrorMessage } from "@/lib/error-message";
+import { MAX_IMAGE_BASE64_LENGTH, validateImage } from "@/lib/openclaw/image-validation";
+import { callOpenclawAgent } from "@/lib/openclaw/agent-client";
+import type { OpenclawRecognizedData } from "@/lib/openclaw/agent-client";
+import { getClientIp, loginAccountLimiter, loginIpLimiter, openclawIpLimiter } from "@/lib/rate-limit";
+import { readJsonBody, RequestBodyTooLargeError } from "@/lib/request-body";
 
 const logger = createLogger('api:openclaw:batch-upload');
 
 const MAX_IMAGES = 20;
-const MAX_IMAGE_SIZE = 5 * 1024 * 1024; // 5MB
-const ALLOWED_MIME_TYPES = ['image/jpeg', 'image/png'];
-const ALLOWED_EXTENSIONS = ['.jpg', '.jpeg', '.png'];
+const MAX_REQUEST_BODY_BYTES = 128 * 1024 * 1024;
+
+const imageSchema = z.object({
+    base64: z.string().min(1).max(MAX_IMAGE_BASE64_LENGTH),
+    mimeType: z.string().trim().max(100),
+    filename: z.string().trim().min(1).max(255),
+});
+
+const requestSchema = z.object({
+    username: z.string().trim().max(320).optional(),
+    password: z.string().max(500).optional(),
+    userEmail: z.string().trim().max(320).optional(),
+    subjectId: z.string().trim().max(100).optional(),
+    images: z.array(imageSchema).min(1).max(MAX_IMAGES),
+});
+
+const authRequestSchema = z.object({
+    username: z.string().trim().max(320).optional(),
+    password: z.string().max(500).optional(),
+    userEmail: z.string().trim().max(320).optional(),
+    subjectId: z.string().trim().max(100).optional(),
+});
 
 interface ImageData {
     base64: string;
@@ -29,205 +49,15 @@ interface ImageData {
     filename: string;
 }
 
-interface OpenclawResponse {
-    success: boolean;
-    data?: {
-        questionText: string;
-        answerText: string;
-        analysis: string;
-        wrongAnswerText?: string;
-        mistakeAnalysis?: string;
-        knowledgePoints: string[];
-        subject?: string;
-        errorType?: string;
-        source?: string;
-        difficultyStars?: number | null;
-        gradeSemester?: string | null;
-    };
-    error?: string;
-}
-
-function validateImage(base64: string, filename: string, mimeType: string): { valid: boolean; error?: string } {
-    if (!base64 || base64.length === 0) {
-        return { valid: false, error: '图片数据为空' };
-    }
-
-    const extension = filename.toLowerCase().substring(filename.lastIndexOf('.'));
-    if (!ALLOWED_EXTENSIONS.includes(extension)) {
-        return { valid: false, error: `不支持的图片格式: ${extension}，仅支持 JPG、PNG` };
-    }
-
-    // mimeType 会写入题目原图的 data URL，须与扩展名一样限定为 JPG、PNG
-    if (!ALLOWED_MIME_TYPES.includes(mimeType)) {
-        return { valid: false, error: `不支持的图片类型: ${String(mimeType).slice(0, 50)}，仅支持 image/jpeg、image/png` };
-    }
-
-    const estimatedSize = (base64.length * 3) / 4;
-    if (estimatedSize > MAX_IMAGE_SIZE) {
-        return { valid: false, error: `图片大小超过限制: ${Math.round(estimatedSize / 1024 / 1024)}MB > 5MB` };
-    }
-
-    return { valid: true };
-}
-
-async function callOpenclawAgent(imageBase64: string, mimeType: string, timeout: number): Promise<OpenclawResponse> {
-    const openclawUrl = process.env.OPENCLAW_API_URL || 'http://localhost:8080';
-    const openclawApiKey = process.env.OPENCLAW_API_KEY || '';
-
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), timeout);
-
-    try {
-        const response = await fetch(`${openclawUrl}/api/recognize`, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                ...(openclawApiKey ? { 'Authorization': `Bearer ${openclawApiKey}` } : {}),
-            },
-            body: JSON.stringify({
-                image: imageBase64,
-                mimeType: mimeType,
-            }),
-            signal: controller.signal,
-        });
-
-        clearTimeout(timeoutId);
-
-        if (!response.ok) {
-            const errorText = await response.text();
-            logger.error({ status: response.status, error: errorText }, 'Openclaw agent error');
-            return {
-                success: false,
-                error: `识别服务异常: HTTP ${response.status}`,
-            };
-        }
-
-        const data = await response.json() as OpenclawResponse;
-        return data;
-    } catch (error) {
-        clearTimeout(timeoutId);
-        
-        if (error instanceof Error && error.name === 'AbortError') {
-            logger.error('Openclaw agent timeout');
-            return {
-                success: false,
-                error: '识别服务超时',
-            };
-        }
-        
-        logger.error({ error: getErrorMessage(error) }, 'Openclaw agent request failed');
-        return {
-            success: false,
-            error: `识别服务请求失败: ${getErrorMessage(error)}`,
-        };
-    }
-}
-
-async function createErrorItem(
-    userId: string,
-    imageBase64: string,
-    mimeType: string,
-    parsedData: OpenclawResponse['data'],
-    finalGradeSemester: string | null,
-    subjectId?: string
-) {
-    const { questionText, answerText, analysis, knowledgePoints, errorType, source } = parsedData || {};
-    const difficultyStars = parseDifficultyStars(parsedData?.difficultyStars);
-
-    const content = {
-        questionText,
-        answerText,
-        analysis,
-        wrongAnswerText: parsedData?.wrongAnswerText,
-        mistakeAnalysis: parsedData?.mistakeAnalysis,
-        originalImageUrl: `data:${mimeType};base64,${imageBase64}`,
-    };
-    const result = await runQuestionImportTransaction(async (tx) => {
-        const duplicate = await findDuplicateQuestion(tx, userId, content);
-        if (duplicate) return recordDuplicateQuestion(tx, userId, duplicate, content);
-
-        const tagNames: string[] = Array.isArray(knowledgePoints) ? knowledgePoints : [];
-        const tagConnections: { id: string }[] = [];
-
-        const subject = subjectId ? await tx.subject.findUnique({ where: { id: subjectId } }) : null;
-        const subjectKey = subject ? inferSubjectFromName(subject.name) : null;
-        const notebookTagSet = subject?.tagSet || 'default';
-
-        for (const tagName of tagNames) {
-            try {
-                let tag = await tx.knowledgeTag.findFirst({
-                    where: {
-                        name: tagName,
-                        tagSet: notebookTagSet,
-                        OR: [
-                            { isSystem: true },
-                            { userId: userId },
-                        ],
-                    },
-                });
-
-                if (!tag) {
-                    const parentId = finalGradeSemester && subjectKey
-                        ? await findParentTagIdForGrade(finalGradeSemester, subjectKey, tx, notebookTagSet)
-                        : null;
-
-                    tag = await tx.knowledgeTag.create({
-                        data: {
-                            name: tagName,
-                            subject: subjectKey || 'other',
-                            isSystem: false,
-                            userId: userId,
-                            parentId: parentId || undefined,
-                            tagSet: notebookTagSet,
-                        },
-                    });
-                }
-
-                tagConnections.push({ id: tag.id });
-            } catch (tagError) {
-                logger.error({ tagName, error: tagError }, 'Error processing tag');
-            }
-        }
-
-        // 事务内确保默认分组存在（并发安全），并解析默认卷别
-        await ensureDefaultPaperGroups(userId, tx);
-        const defaultPaperLevel = await getDefaultPaperLevelGroupId(userId, difficultyStars, tx);
-
-        const errorItem = await tx.errorItem.create({
-            data: {
-                shortId: await generateUniqueShortId(tx),
-                userId: userId,
-                subjectId: subjectId || undefined,
-                originalImageUrl: `data:${mimeType};base64,${imageBase64}`,
-                ocrText: questionText || null,
-                questionText: questionText || null,
-                answerText: answerText || null,
-                analysis: analysis || null,
-                knowledgePoints: JSON.stringify(tagNames),
-                gradeSemester: finalGradeSemester,
-                paperLevel: defaultPaperLevel,
-                difficultyStars,
-                errorType: errorType || null,
-                source: source || 'Openclaw',
-                masteryLevel: 0,
-                tags: {
-                    connect: tagConnections,
-                },
-            },
-            include: {
-                tags: true,
-                subject: true,
-            },
-        });
-
-        return errorItem;
-    });
-    if ('duplicate' in result && result.duplicate) scheduleMasteryEvaluation([result.id]);
-    return result;
-}
-
 export async function POST(req: Request) {
     logger.info('POST /api/openclaw/batch-upload called');
+
+    const clientIp = getClientIp(req.headers);
+    if (clientIp) {
+        const retryAfter = openclawIpLimiter.retryAfter(clientIp);
+        if (retryAfter > 0) return tooManyRequests(retryAfter);
+        openclawIpLimiter.hit(clientIp);
+    }
 
     // 获取请求头中的 API Key
     const apiKey = req.headers.get('x-api-key');
@@ -242,8 +72,16 @@ export async function POST(req: Request) {
     let task: BackgroundTaskHandle | null = null;
 
     try {
-        const body = await req.json();
-        const requestData = body;
+        let rawBody: unknown;
+        try {
+            rawBody = await readJsonBody(req, MAX_REQUEST_BODY_BYTES);
+        } catch (error) {
+            if (error instanceof RequestBodyTooLargeError) return badRequest('OPENCLAW_REQUEST_TOO_LARGE');
+            throw error;
+        }
+        const parsedAuthRequest = authRequestSchema.safeParse(rawBody);
+        if (!parsedAuthRequest.success) return badRequest('OPENCLAW_INVALID_REQUEST', parsedAuthRequest.error.issues);
+        const authRequestData = parsedAuthRequest.data;
 
         // 根据认证模式选择验证方式
         if (authMode === 'apikey' && expectedApiKey) {
@@ -258,7 +96,9 @@ export async function POST(req: Request) {
                 );
             }
 
-            if (apiKey !== expectedApiKey) {
+            const candidate = Buffer.from(apiKey);
+            const expected = Buffer.from(expectedApiKey);
+            if (candidate.length !== expected.length || !timingSafeEqual(candidate, expected)) {
                 logger.warn('Invalid API key provided');
                 return createErrorResponse(
                     'API密钥无效',
@@ -268,11 +108,12 @@ export async function POST(req: Request) {
                 );
             }
 
-            userEmail = requestData.userEmail;
-            subjectId = requestData.subjectId;
+            userEmail = authRequestData.userEmail;
+            subjectId = authRequestData.subjectId;
+            if (!userEmail) return badRequest('OPENCLAW_USER_REQUIRED');
         } else {
             // 用户名密码认证模式（默认）
-            const { username, password } = requestData;
+            const { username, password } = authRequestData;
 
             if (!username || !password) {
                 return createErrorResponse(
@@ -283,23 +124,48 @@ export async function POST(req: Request) {
                 );
             }
 
-            // 从数据库查找用户（支持邮箱或用户名登录）
-            user = await prisma.user.findFirst({
-                where: {
-                    OR: [
-                        { email: username },
-                        { name: username }
-                    ]
-                }
-            });
+            // 与 NextAuth 一致：按账号与来源 IP 计失败次数，超限先拒绝，避免绕过登录锁定
+            const accountKey = username.trim().toLowerCase();
+            const accountRetryAfter = loginAccountLimiter.retryAfter(accountKey);
+            const ipRetryAfter = clientIp ? loginIpLimiter.retryAfter(clientIp) : 0;
+            const retryAfter = Math.max(accountRetryAfter, ipRetryAfter);
+            if (retryAfter > 0) return tooManyRequests(retryAfter);
+            const recordFailure = () => {
+                loginAccountLimiter.hit(accountKey);
+                if (clientIp) loginIpLimiter.hit(clientIp);
+            };
 
-            if (!user) {
-                logger.warn({ username }, 'User not found');
+            // 邮箱按规范化小写后精确查找，绝不回退匹配其他用户的 name 字段
+            if (accountKey.includes('@')) {
+                user = await prisma.user.findUnique({ where: { email: accountKey } });
+            } else {
+                // 用户名不唯一：命中多个启用账号时拒绝认证，要求改用邮箱登录
+                const matches = await prisma.user.findMany({
+                    where: { name: username.trim(), isActive: true },
+                    take: 2,
+                });
+                if (matches.length > 1) {
+                    logger.warn({ username }, 'Duplicate active usernames');
+                    recordFailure();
+                    return createErrorResponse(
+                        '存在重名账号，请使用邮箱登录',
+                        401,
+                        ErrorCode.UNAUTHORIZED,
+                        'Duplicate username, use email instead'
+                    );
+                }
+                user = matches[0] ?? null;
+            }
+
+            // 用户不存在、账号停用与密码错误统一返回 401，避免按状态码枚举已注册邮箱
+            if (!user || !user.isActive) {
+                logger.warn({ username }, 'User not found or disabled');
+                recordFailure();
                 return createErrorResponse(
-                    '用户不存在',
-                    404,
-                    ErrorCode.USER_NOT_FOUND,
-                    'User not found'
+                    '用户名或密码错误',
+                    401,
+                    ErrorCode.UNAUTHORIZED,
+                    'Invalid username or password'
                 );
             }
 
@@ -307,18 +173,24 @@ export async function POST(req: Request) {
             const isPasswordValid = await compare(password, user.password);
             if (!isPasswordValid) {
                 logger.warn({ username }, 'Invalid password');
+                recordFailure();
                 return createErrorResponse(
-                    '密码错误',
+                    '用户名或密码错误',
                     401,
                     ErrorCode.UNAUTHORIZED,
-                    'Invalid password'
+                    'Invalid username or password'
                 );
             }
 
+            loginAccountLimiter.reset(accountKey);
             userEmail = user.email;
-            subjectId = requestData.subjectId;
+            subjectId = authRequestData.subjectId;
             logger.info({ userId: user.id, email: user.email }, 'User authenticated via credentials');
         }
+
+        const parsedRequest = requestSchema.safeParse(rawBody);
+        if (!parsedRequest.success) return badRequest('OPENCLAW_INVALID_REQUEST', parsedRequest.error.issues);
+        const requestData = parsedRequest.data;
 
         // 获取图片数组
         const { images } = requestData;
@@ -347,7 +219,7 @@ export async function POST(req: Request) {
         let dbUser = user;
         if (!dbUser) {
             dbUser = await prisma.user.findUnique({
-                where: { email: userEmail },
+                where: { email: userEmail, isActive: true },
             });
         }
 
@@ -408,25 +280,44 @@ export async function POST(req: Request) {
             }
 
             try {
-                const gradeInput = {
-                    questionText: openclawResponse.data.questionText,
-                    recognizedGradeSemester: openclawResponse.data.gradeSemester,
-                };
-                const duplicateBeforeRecognition = needsQuestionGradeRecognition(dbUser, gradeInput)
-                    ? await findDuplicateQuestion(prisma, dbUser.id, gradeInput) : null;
-                const gradeResult = await prepareImportGrade(dbUser, gradeInput, duplicateBeforeRecognition !== null);
-                if (gradeResult.response) {
-                    results.push({ success: false, index: i, error: 'AI_DAILY_LIMIT_EXCEEDED' });
+                const parsed: OpenclawRecognizedData = openclawResponse.data;
+                const payload = importSchema.safeParse({
+                    questionText: parsed.questionText,
+                    answerText: parsed.answerText,
+                    analysis: parsed.analysis,
+                    wrongAnswerText: parsed.wrongAnswerText || null,
+                    mistakeAnalysis: parsed.mistakeAnalysis || null,
+                    knowledgePoints: Array.isArray(parsed.knowledgePoints) ? parsed.knowledgePoints : [],
+                    difficultyStars: parseDifficultyStars(parsed.difficultyStars),
+                    recognizedGradeSemester: parsed.gradeSemester ?? undefined,
+                    originalImageUrl: `data:${mimeType};base64,${base64}`,
+                    subjectId: subjectId || undefined,
+                });
+
+                if (!payload.success) {
+                    results.push({ success: false, index: i, error: `导入失败: 题目数据不合法` });
                     continue;
                 }
-                const errorItem = await createErrorItem(
-                    dbUser.id,
-                    base64,
-                    mimeType,
-                    openclawResponse.data,
-                    gradeResult.gradeSemester,
-                    subjectId
-                );
+
+                const saveResult = await saveQuestion(dbUser, payload.data, {
+                    origin: 'openclaw',
+                    extraErrorItemData: {
+                        ocrText: parsed.questionText || null,
+                        errorType: parsed.errorType || null,
+                        source: parsed.source || 'Openclaw',
+                    },
+                });
+
+                if (!saveResult.ok) {
+                    results.push({
+                        success: false,
+                        index: i,
+                        error: isAiRejectionCode(saveResult.error.code) ? saveResult.error.code : `导入失败: ${saveResult.error.code}`,
+                    });
+                    continue;
+                }
+
+                const errorItem = saveResult.item;
 
                 results.push({
                     success: true,
@@ -458,10 +349,10 @@ export async function POST(req: Request) {
         if (successCount === 0) currentTask.fail('ALL_FAILED');
         else currentTask.succeed();
 
-        logger.info({ 
-            total: results.length, 
-            success: successCount, 
-            failed: failCount 
+        logger.info({
+            total: results.length,
+            success: successCount,
+            failed: failCount
         }, 'Batch upload completed');
 
         const statusCode = failCount === 0 ? 201 : 207;

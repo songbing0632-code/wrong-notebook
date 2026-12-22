@@ -32,12 +32,13 @@ const mocks = vi.hoisted(() => {
     };
 });
 
-vi.mock('@anthropic-ai/sdk', () => {
+vi.mock('@anthropic-ai/sdk', async () => {
+    const { sdkMethod } = await import('../../helpers/sdk-response');
     class MockAnthropic {
         static APIError = mocks.APIError;
         static APIConnectionError = mocks.APIConnectionError;
         static APIConnectionTimeoutError = mocks.APIConnectionTimeoutError;
-        messages = { create: mocks.create };
+        messages = { create: sdkMethod(mocks.create) };
         constructor(options: unknown) {
             mocks.clientOptions.push(options);
         }
@@ -93,6 +94,35 @@ describe('AnthropicProvider', () => {
         mocks.clientOptions.length = 0;
     });
 
+    it('按设置发送 output_config.effort（含 xhigh/max 与自适应思考），未设置或 none 时不发送', async () => {
+        mocks.create.mockResolvedValue(message(QUESTION_XML));
+        await new AnthropicProvider({ apiKey: 'test-key', thinkingLevel: 'high' }).generateSimilarQuestion('原题', []);
+        expect(mocks.create.mock.calls[0][0].output_config).toEqual({ effort: 'high' });
+        expect(mocks.create.mock.calls[0][0].thinking).toEqual({ type: 'adaptive' });
+
+        mocks.create.mockClear();
+        mocks.create.mockResolvedValue(message(QUESTION_XML));
+        await new AnthropicProvider({ apiKey: 'test-key', model: 'claude-opus-4-6', thinkingLevel: 'xhigh' }).generateSimilarQuestion('原题', []);
+        expect(mocks.create.mock.calls[0][0].output_config).toEqual({ effort: 'xhigh' });
+        expect(mocks.create.mock.calls[0][0].thinking).toEqual({ type: 'adaptive' });
+
+        mocks.create.mockClear();
+        mocks.create.mockResolvedValue(message(QUESTION_XML));
+        await new AnthropicProvider({ apiKey: 'test-key', model: 'MiniMax-M4', thinkingLevel: 'max' }).generateSimilarQuestion('原题', []);
+        expect(mocks.create.mock.calls[0][0].output_config).toEqual({ effort: 'max' });
+        expect(mocks.create.mock.calls[0][0]).not.toHaveProperty('thinking');
+
+        mocks.create.mockClear();
+        mocks.create.mockResolvedValue(message(QUESTION_XML));
+        await new AnthropicProvider({ apiKey: 'test-key', thinkingLevel: 'none' }).generateSimilarQuestion('原题', []);
+        expect(mocks.create.mock.calls[0][0]).not.toHaveProperty('output_config');
+
+        mocks.create.mockClear();
+        mocks.create.mockResolvedValue(message(QUESTION_XML));
+        await new AnthropicProvider({ apiKey: 'test-key' }).generateSimilarQuestion('原题', []);
+        expect(mocks.create.mock.calls[0][0]).not.toHaveProperty('output_config');
+    });
+
     it('缺少 API Key 时报认证错误', () => {
         expect(() => new AnthropicProvider({})).toThrow(/AI_AUTH_ERROR/);
     });
@@ -128,7 +158,8 @@ describe('AnthropicProvider', () => {
 
         const request = mocks.create.mock.calls[0][0];
         expect(request.model).toBe('claude-test');
-        expect(request.max_tokens).toBe(8192);
+        // 未收录的模型用默认上限
+        expect(request.max_tokens).toBe(262144);
         expect(typeof request.system).toBe('string');
         expect(request.messages[0].content[0]).toEqual({
             type: 'image',
@@ -160,7 +191,7 @@ describe('AnthropicProvider', () => {
 
         const tags = await provider.suggestKnowledgeTags({ questionText: '2+3', subject: '数学', allowedTags: ['加法', '减法'] });
 
-        expect(tags).toEqual({ tags: ['加法'], difficultyStars: null });
+        expect(tags).toEqual({ tags: ['加法'], difficultyStars: null, questionType: null });
     });
 
     it('单独重绘配图：以图片块发送并解析配图', async () => {
@@ -174,21 +205,18 @@ describe('AnthropicProvider', () => {
         expect(figure.figureSvg).toContain('<rect');
     });
 
-    it('正文为空且因 max_tokens 截断时，按默认模型的最大输出重试一次', async () => {
-        mocks.create
-            .mockResolvedValueOnce({ content: [{ type: 'thinking', thinking: '...', signature: 'x' }], stop_reason: 'max_tokens', usage: {} })
-            .mockResolvedValueOnce(message('{"probability": 85, "reason": "连续答对"}'));
+    it('直接按默认模型的最大输出请求，只调用一次', async () => {
+        mocks.create.mockResolvedValueOnce(message('{"probability": 85, "reason": "连续答对"}'));
         const provider = new AnthropicProvider({ apiKey: 'sk-ant' });
 
         const result = await provider.evaluateMastery({ questionText: 'q', knowledgePoints: [], history: [], ruleProbability: 0.5 });
 
-        expect(mocks.create).toHaveBeenCalledTimes(2);
-        expect(mocks.create.mock.calls[0][0].max_tokens).toBe(4096);
-        expect(mocks.create.mock.calls[1][0].max_tokens).toBe(128000);
+        expect(mocks.create).toHaveBeenCalledTimes(1);
+        expect(mocks.create.mock.calls[0][0].max_tokens).toBe(128000);
         expect(result.probability).toBe(0.85);
     });
 
-    it('重试后仍被截断时报 AI_OUTPUT_TRUNCATED', async () => {
+    it('用满上限仍被截断且没有正文时报 AI_OUTPUT_TRUNCATED', async () => {
         mocks.create.mockResolvedValue({ content: [], stop_reason: 'max_tokens', usage: {} });
         const provider = new AnthropicProvider({ apiKey: 'sk-ant' });
 
@@ -199,6 +227,7 @@ describe('AnthropicProvider', () => {
         [new mocks.APIError(401, 'invalid x-api-key'), 'AI_AUTH_ERROR'],
         [new mocks.APIError(403, 'forbidden'), 'AI_PERMISSION_DENIED'],
         [new mocks.APIError(404, 'model not found'), 'AI_NOT_FOUND'],
+        [new mocks.APIError(402, 'insufficient balance'), 'AI_QUOTA_EXCEEDED'],
         [new mocks.APIError(429, 'rate limited'), 'AI_QUOTA_EXCEEDED'],
         [new mocks.APIError(529, 'overloaded'), 'AI_SERVICE_UNAVAILABLE'],
         [new mocks.APIConnectionTimeoutError(), 'AI_TIMEOUT_ERROR'],
@@ -228,7 +257,7 @@ describe('Anthropic Provider SVG 动画讲解', () => {
         const svg = await provider.generateSvgAnimation('求面积', '6', '解析');
 
         const request = mocks.create.mock.calls.at(-1)?.[0];
-        expect(request.max_tokens).toBe(16384);
+        expect(request.max_tokens).toBe(128000);
         expect(JSON.parse(request.messages[0].content).data.questionText).toBe('求面积');
         expect(svg).toContain('<set attributeName="opacity"');
         expect(svg).not.toContain('<script');
@@ -247,7 +276,7 @@ describe('Anthropic Provider 补写语音讲解稿', () => {
         expect(await provider.generateSvgNarration('求面积', '6', '解析', narrationSvg)).toEqual(expectedNarration);
 
         const request = mocks.create.mock.calls.at(-1)?.[0];
-        expect(request.max_tokens).toBe(4096);
+        expect(request.max_tokens).toBe(128000);
         expect(JSON.parse(request.messages[0].content).data.svgAnimation).toContain('begin="3s"');
         expect(JSON.parse(request.messages[0].content).data.svgAnimation).not.toContain('旧的');
         expect(request.system).not.toContain('begin="3s"');
@@ -268,6 +297,16 @@ describe('Anthropic Provider 修复 LaTeX', () => {
 
         expect(await provider.fixLatex(latexInput)).toEqual({ answerText: '$\\frac{1}{2}$' });
         expect(JSON.parse(mocks.create.mock.calls.at(-1)?.[0].messages[0].content).data.fields.answerText).toEqual(latexInput.answerText);
+    });
+});
+
+describe('Anthropic Provider 修正题目文字', () => {
+    it('解析修正结果', async () => {
+        mocks.create.mockResolvedValue(message('{"questions":[{"id":"q1","text":"100公顷","uncertain":[]}]}'));
+        const provider = new AnthropicProvider({ apiKey: 'sk-ant' });
+
+        expect(await provider.fixQuestionText([{ id: 'q1', text: '100公项' }])).toEqual([{ id: 'q1', text: '100公顷', uncertain: [] }]);
+        expect(JSON.parse(mocks.create.mock.calls.at(-1)?.[0].messages[0].content).data.questions[0].text).toBe('100公项');
     });
 });
 
@@ -323,10 +362,49 @@ describe('请求材料边界与标签约束回归', () => {
         expect(result.knowledgePoints).toEqual(['加法']);
         const request = mocks.create.mock.calls.at(-1)?.[0];
         expect(request.system).not.toContain(question);
-        expect(request.system).toContain('9 个 XML 标签');
+        expect(request.system).toContain('10 个 XML 标签');
         expect(JSON.parse(request.messages[0].content).data.questionText).toBe(question);
         expect(JSON.parse(request.messages[0].content).data.tagOptions.candidateTags).toEqual(candidates);
         const empty = await provider.reanswerQuestion(question, 'zh', '数学', undefined, null, { subjectName: '数学', tags: [] });
         expect(empty.knowledgePoints).toEqual([]);
+    });
+});
+
+describe('AnthropicProvider 用量与请求 ID', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+    });
+
+    it('输入 token 计入缓存写入和缓存命中，记录实际模型和请求 ID', async () => {
+        const { withHeaders } = await import('../../helpers/sdk-response');
+        mocks.create.mockResolvedValue(withHeaders({
+            ...message('{"correct":true,"reason":"一致"}'),
+            model: 'claude-sonnet-5-5-20261001',
+            usage: { input_tokens: 100, cache_creation_input_tokens: 20, cache_read_input_tokens: 300, output_tokens: 50 },
+        }, { 'request-id': 'req_abc' }));
+        const provider = new AnthropicProvider({ apiKey: 'k' });
+        const observer = vi.fn();
+        provider.observeCompletions(observer);
+
+        await provider.gradeAnswer({ questionText: '1+1', answerText: '2', userAnswer: '2' });
+
+        expect(observer).toHaveBeenCalledWith(expect.objectContaining({
+            task: 'grading',
+            status: 'succeeded',
+            usage: { inputTokens: 420, outputTokens: 50, cachedInputTokens: 300 },
+            model: 'claude-sonnet-5-5-20261001',
+            requestId: 'req_abc',
+        }));
+    });
+
+    it('兼容接口只返回基本用量时照常记录', async () => {
+        mocks.create.mockResolvedValue(message('{"correct":true,"reason":"一致"}'));
+        const provider = new AnthropicProvider({ apiKey: 'k', model: 'MiniMax-M3' });
+        const observer = vi.fn();
+        provider.observeCompletions(observer);
+
+        await provider.gradeAnswer({ questionText: '1+1', answerText: '2', userAnswer: '2' });
+
+        expect(observer.mock.calls[0][0]).toMatchObject({ usage: { inputTokens: 10, outputTokens: 10 }, model: 'MiniMax-M3' });
     });
 });

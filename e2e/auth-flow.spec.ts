@@ -1,18 +1,18 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from './support/fixtures';
 import { acceptConfirmDialog, ADMIN_PASSWORD } from './helpers';
 
 test.describe('Authentication Flow', () => {
 
-    test('Registration and fallback Login', async ({ page }) => {
+    test('Registration and fallback Login', async ({ page, scenario }) => {
         // 增加测试超时时间
         test.setTimeout(60000);
 
         const user = {
-            name: 'jason',
-            email: 'jason@qq.com',
+            name: `jason-${scenario.id}`,
+            email: `auth-${scenario.id}@example.test`,
             password: '123456',
             stage: 'junior_high',
-            year: '2024' // 使用当前年份确保有效
+            year: String(new Date().getFullYear() - 2) // 使用相对年份，避免长期运行后样本失效。
         };
 
         // --- Try Registration ---
@@ -52,7 +52,7 @@ test.describe('Authentication Flow', () => {
                 console.log('Registration error visible, going to login.');
                 await page.goto('/login');
             }
-        } catch (e) {
+        } catch {
             if (page.url().includes('/login')) {
                 console.log('Redirected to login page automatically.');
             } else {
@@ -74,11 +74,25 @@ test.describe('Authentication Flow', () => {
         // Wait for redirect to home
         await page.waitForURL('/', { timeout: 10000 });
 
+        // 新注册用户首次进入时弹出 AI 数据授权，同意后关闭
+        const consent = page.getByRole('dialog', { name: /AI 数据授权|AI data sharing/ });
+        await expect(consent).toBeVisible({ timeout: 10000 });
+        await expect(consent).toContainText(/题目的文字和图片|Question text and images/);
+        await consent.getByRole('button', { name: /同意并继续|Agree and continue/ }).click();
+        await expect(consent).toBeHidden();
+        await expect.poll(async () => (await scenario.db.user.findUnique({ where: { email: user.email }, select: { aiDataConsentAt: true } }))?.aiDataConsentAt).not.toBeNull();
+
         // Verify Content
         await expect(page.locator('body')).toContainText(user.name);
 
         // --- Logout User ---
-        await page.locator('button[title*="Logout"], button[title*="退出"]').click();
+        await page.getByRole('button', { name: /^(设置|Settings)$/ }).click();
+        const userSettings = page.getByRole('dialog');
+        await expect(userSettings).toBeVisible({ timeout: 5000 });
+        const accountTab = userSettings.getByRole('tab', { name: /^(Account|账户)$/ });
+        if (await accountTab.count()) await accountTab.click();
+        await userSettings.getByRole('button', { name: /^(Logout|退出登录)$/ }).click();
+        await acceptConfirmDialog(page);
         await page.waitForURL('**/login');
 
         // --- Login as Admin ---
@@ -87,24 +101,24 @@ test.describe('Authentication Flow', () => {
         await page.locator('button[type="submit"]').click();
 
         // Verify Admin Login and Home Page
-        await page.waitForURL('**/');
+        await page.waitForURL('**/admin');
 
         // --- Go to Settings > User Management ---
         // Open Settings (Button with gear icon, sr-only text "Settings" or "设置")
         await page.getByRole('button').filter({ has: page.locator('svg.lucide-settings') }).click();
 
         // Wait for Dialog
-        await expect(page.getByRole('dialog')).toBeVisible({ timeout: 5000 });
+        const adminSettings = page.getByRole('dialog');
+        await expect(adminSettings).toBeVisible({ timeout: 5000 });
 
         // Click "User Management" / "用户管理" Tab
-        await page.getByRole('tab', { name: /User Management|用户管理/ }).click();
+        await adminSettings.getByRole('tab', { name: /User Management|用户管理/ }).click();
 
         // 等待用户列表加载
-        await page.waitForTimeout(1000);
 
         // --- Delete User 'jason' ---
-        // Find row with 'jason@qq.com'
-        const userRow = page.locator('tr').filter({ hasText: user.email });
+        // 管理后台首页也有用户表，只在设置对话框内定位目标行，避免读到未刷新的旧行
+        const userRow = adminSettings.locator('tr').filter({ hasText: user.email });
 
         // 使用更长的超时时间等待用户行出现
         await expect(userRow).toBeVisible({ timeout: 10000 });
@@ -117,15 +131,12 @@ test.describe('Authentication Flow', () => {
         await acceptConfirmDialog(page);
 
         // Verify user is gone
-        await expect(page.locator('tr').filter({ hasText: user.email })).not.toBeVisible({ timeout: 5000 });
+        await expect(adminSettings.locator('tr').filter({ hasText: user.email })).not.toBeVisible({ timeout: 5000 });
 
         // --- Logout Admin ---
-        // Close dialog first
-        await page.keyboard.press('Escape');
-        await expect(page.getByRole('dialog')).not.toBeVisible();
-
-        // Click Logout
-        await page.locator('button[title*="Logout"], button[title*="退出"]').click();
+        await adminSettings.getByRole('tab', { name: /^(Account|账户)$/ }).click();
+        await adminSettings.getByRole('button', { name: /^(Logout|退出登录)$/ }).click();
+        await acceptConfirmDialog(page);
         await page.waitForURL('**/login');
 
     });

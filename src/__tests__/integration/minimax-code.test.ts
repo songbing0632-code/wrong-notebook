@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
     getServerSession: vi.fn(),
+    userFindUnique: vi.fn(),
     startDeviceLogin: vi.fn(),
     pollDeviceLogin: vi.fn(),
     fetchProfile: vi.fn(),
@@ -19,6 +20,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('next-auth', () => ({ getServerSession: mocks.getServerSession }));
 vi.mock('@/lib/auth', () => ({ authOptions: {} }));
+vi.mock('@/lib/prisma', () => ({ prisma: { user: { findUnique: mocks.userFindUnique } } }));
 vi.mock('@/lib/minimax-code/api', async (importOriginal) => ({
     ...(await importOriginal<typeof import('@/lib/minimax-code/api')>()),
     startDeviceLogin: mocks.startDeviceLogin,
@@ -36,8 +38,10 @@ import { GET as POLL, POST as START } from '@/app/api/minimax-code/login/route';
 import { MiniMaxCodeAuthError } from '@/lib/minimax-code/api';
 import { readMiniMaxCodeState, updateMiniMaxCodeState } from '@/lib/minimax-code/store';
 
-const adminSession = { user: { id: 'admin-1', role: 'admin' }, expires: '2099-01-01' };
-const userSession = { user: { id: 'user-1', role: 'user' }, expires: '2099-01-01' };
+const adminSession = { user: { id: 'admin-1', email: 'admin@localhost', role: 'admin' }, expires: '2099-01-01' };
+const userSession = { user: { id: 'user-1', email: 'user@localhost', role: 'user' }, expires: '2099-01-01' };
+const adminDbUser = { id: 'admin-1', email: 'admin@localhost', name: 'Admin', role: 'admin' };
+const userDbUser = { id: 'user-1', email: 'user@localhost', name: 'User', role: 'user' };
 
 let dir: string;
 const originalConfigDir = process.env.CONFIG_DIR;
@@ -55,11 +59,21 @@ function saveAccount() {
     }));
 }
 
+function saveGlobalAccount() {
+    updateMiniMaxCodeState(() => ({
+        account: {
+            accessToken: 'global_secret', refreshToken: 'global_refresh', expiresAt: inMinutes(60),
+            userId: 'g1', name: 'Global User', email: null, loggedInAt: '2026-10-25T00:00:00.000Z',
+        },
+    }), 'global');
+}
+
 beforeEach(() => {
     vi.clearAllMocks();
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'minimax-code-api-'));
     process.env.CONFIG_DIR = dir;
     mocks.getServerSession.mockResolvedValue(adminSession);
+    mocks.userFindUnique.mockResolvedValue(adminDbUser);
 });
 
 afterEach(() => {
@@ -67,11 +81,22 @@ afterEach(() => {
     fs.rmSync(dir, { recursive: true, force: true });
 });
 
+describe('凭据落盘', () => {
+    it('原子写入后只保留状态文件且权限为 0600', () => {
+        saveAccount();
+
+        expect(fs.readdirSync(dir)).toEqual(['minimax-code.json']);
+        const mode = fs.statSync(path.join(dir, 'minimax-code.json')).mode & 0o777;
+        expect(mode).toBe(0o600);
+    });
+});
+
 describe('权限', () => {
     it('未登录返回 401，普通用户返回 403', async () => {
         mocks.getServerSession.mockResolvedValue(null);
         expect((await GET()).status).toBe(401);
         mocks.getServerSession.mockResolvedValue(userSession);
+        mocks.userFindUnique.mockResolvedValue(userDbUser);
         expect((await GET()).status).toBe(403);
         expect((await DELETE()).status).toBe(403);
         expect((await START()).status).toBe(403);
@@ -105,7 +130,7 @@ describe('GET /api/minimax-code', () => {
             checkin: { autoCheckin: true, today: { checkedToday: false, streakDays: 2 }, last: null },
         });
         expect(text).not.toContain('secret');
-        expect(mocks.fetchCredits).toHaveBeenCalledWith('mmoat_secret');
+        expect(mocks.fetchCredits).toHaveBeenCalledWith('cn', 'mmoat_secret');
     });
 
     it('凭据被拒且无法刷新时显示登录失效', async () => {
@@ -117,6 +142,19 @@ describe('GET /api/minimax-code', () => {
 
         expect(data).toMatchObject({ login: 'expired', credits: null });
         expect(readMiniMaxCodeState().account?.invalid).toBe(true);
+    });
+
+    it('?site=global 读取国际站账号与积分', async () => {
+        saveGlobalAccount();
+        mocks.fetchCredits.mockResolvedValue({ total: 100, free: 100, purchased: 0, plan: null });
+        mocks.fetchCheckinStatus.mockResolvedValue({ checkedToday: false, streakDays: 0, points: 0, bonusPoints: 0 });
+
+        const request = new Request('http://localhost/api/minimax-code?site=global');
+        const data = await (await GET(request)).json();
+
+        expect(data).toMatchObject({ login: 'active', account: { name: 'Global User', userId: 'g1' } });
+        expect(mocks.fetchCredits).toHaveBeenCalledWith('global', 'global_secret');
+        expect(mocks.fetchCheckinStatus).toHaveBeenCalledWith('global', 'global_secret');
     });
 
     it('积分查询网络失败时仍显示已登录', async () => {

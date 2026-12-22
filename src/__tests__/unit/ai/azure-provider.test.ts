@@ -8,12 +8,13 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 const mockAzureCompletionCreate = vi.hoisted(() => vi.fn());
 
 // Mock Azure OpenAI SDK
-vi.mock('openai', () => {
+vi.mock('openai', async () => {
+    const { sdkMethod } = await import('../../helpers/sdk-response');
     return {
         AzureOpenAI: class MockAzureOpenAI {
             chat = {
                 completions: {
-                    create: mockAzureCompletionCreate,
+                    create: sdkMethod(mockAzureCompletionCreate),
                 },
             };
         },
@@ -54,11 +55,9 @@ vi.mock('@/lib/ai/tag-service', () => ({
 
 // Delayed import to ensure mocks are applied
 import { AzureOpenAIProvider } from '@/lib/ai/azure-provider';
-import type { ParsedQuestion } from '@/lib/ai/types';
+import { extractTag, parseQuestionResponse } from '@/lib/ai/response-parser';
 
 type PrivateAzureProvider = {
-    parseResponse(text: string): ParsedQuestion;
-    extractTag(text: string, tagName: string): string | null;
     handleError(error: unknown): never;
 };
 
@@ -78,6 +77,21 @@ describe('Azure OpenAI Provider 初始化', () => {
     });
     beforeEach(() => {
         vi.clearAllMocks();
+    });
+
+    it('按设置发送 reasoning_effort', async () => {
+        const provider = new AzureOpenAIProvider({
+            apiKey: 'test-key',
+            endpoint: 'https://test.openai.azure.com',
+            deploymentName: 'gpt-6.1-sol-deployment',
+            model: 'gpt-6.1-sol',
+            thinkingLevel: 'medium',
+        });
+        mockAzureCompletionCreate.mockResolvedValue({
+            choices: [{ finish_reason: 'stop', message: { content: '<question_text>Q</question_text><answer_text>A</answer_text><analysis>An</analysis><subject>数学</subject>' } }],
+        });
+        await provider.generateSimilarQuestion('原题', []);
+        expect(mockAzureCompletionCreate.mock.calls[0][0].reasoning_effort).toBe('medium');
     });
 
     describe('构造函数验证', () => {
@@ -221,18 +235,11 @@ describe('Azure OpenAI Provider 初始化', () => {
 });
 
 describe('Azure OpenAI Provider 响应解析', () => {
-    let provider: AzureOpenAIProvider;
-
     beforeEach(() => {
         vi.clearAllMocks();
-        provider = new AzureOpenAIProvider({
-            apiKey: 'test-key',
-            endpoint: 'https://test.openai.azure.com',
-            deploymentName: 'gpt-4o',
-        });
     });
 
-    describe('parseResponse', () => {
+    describe('parseQuestionResponse', () => {
         it('应该正确解析包含所有必需标签的响应', () => {
             const mockResponse = `
 <question_text>求函数 f(x) = x^2 的最小值</question_text>
@@ -243,8 +250,7 @@ describe('Azure OpenAI Provider 响应解析', () => {
 <requires_image>true</requires_image>
             `.trim();
 
-            // Access private method via type assertion
-            const result = asPrivateProvider(provider).parseResponse(mockResponse);
+            const result = parseQuestionResponse(mockResponse);
 
             expect(result.questionText).toBe('求函数 f(x) = x^2 的最小值');
             expect(result.answerText).toBe('最小值为 0');
@@ -263,7 +269,7 @@ describe('Azure OpenAI Provider 响应解析', () => {
 <requires_image>false</requires_image>
             `.trim();
 
-            const result = asPrivateProvider(provider).parseResponse(mockResponse);
+            const result = parseQuestionResponse(mockResponse);
 
             expect(result.requiresImage).toBe(false);
         });
@@ -278,7 +284,7 @@ describe('Azure OpenAI Provider 响应解析', () => {
 <mistake_analysis>移项后没有正确处理常数项。</mistake_analysis>
             `.trim();
 
-            const result = asPrivateProvider(provider).parseResponse(mockResponse);
+            const result = parseQuestionResponse(mockResponse);
 
             expect(result.wrongAnswerText).toBe('x = 4');
             expect(result.mistakeStatus).toBe('wrong_attempt');
@@ -292,7 +298,7 @@ describe('Azure OpenAI Provider 响应解析', () => {
 <analysis>测试解析</analysis>
             `.trim();
 
-            const result = asPrivateProvider(provider).parseResponse(mockResponse);
+            const result = parseQuestionResponse(mockResponse);
 
             expect(result.wrongAnswerText).toBe('');
             expect(result.mistakeAnalysis).toBe('');
@@ -307,7 +313,7 @@ describe('Azure OpenAI Provider 响应解析', () => {
 <subject>无效学科</subject>
             `.trim();
 
-            const result = asPrivateProvider(provider).parseResponse(mockResponse);
+            const result = parseQuestionResponse(mockResponse);
 
             expect(result.subject).toBe('其他');
         });
@@ -320,7 +326,7 @@ describe('Azure OpenAI Provider 响应解析', () => {
 <knowledge_points>知识点1, 知识点2, 知识点3</knowledge_points>
             `.trim();
 
-            const result = asPrivateProvider(provider).parseResponse(mockResponse);
+            const result = parseQuestionResponse(mockResponse);
 
             expect(result.knowledgePoints).toHaveLength(3);
             expect(result.knowledgePoints).toContain('知识点1');
@@ -336,7 +342,7 @@ describe('Azure OpenAI Provider 响应解析', () => {
 <knowledge_points>知识点1,知识点2,知识点3</knowledge_points>
             `.trim();
 
-            const result = asPrivateProvider(provider).parseResponse(mockResponse);
+            const result = parseQuestionResponse(mockResponse);
 
             expect(result.knowledgePoints).toHaveLength(3);
         });
@@ -347,28 +353,28 @@ describe('Azure OpenAI Provider 响应解析', () => {
 <answer_text>测试答案</answer_text>
             `.trim();
 
-            expect(() => asPrivateProvider(provider).parseResponse(mockResponse)).toThrow('Missing critical XML tags');
+            expect(() => parseQuestionResponse(mockResponse)).toThrow('Missing critical XML tags');
         });
     });
 
     describe('extractTag', () => {
         it('应该正确提取标签内容', () => {
             const text = '<test>content</test>';
-            const result = asPrivateProvider(provider).extractTag(text, 'test');
+            const result = extractTag(text, 'test');
 
             expect(result).toBe('content');
         });
 
         it('应该去除首尾空格', () => {
             const text = '<test>  content with spaces  </test>';
-            const result = asPrivateProvider(provider).extractTag(text, 'test');
+            const result = extractTag(text, 'test');
 
             expect(result).toBe('content with spaces');
         });
 
         it('标签不存在时应该返回 null', () => {
             const text = '<other>content</other>';
-            const result = asPrivateProvider(provider).extractTag(text, 'test');
+            const result = extractTag(text, 'test');
 
             expect(result).toBeNull();
         });
@@ -381,7 +387,7 @@ line 2
 line 3
 </test>
             `.trim();
-            const result = asPrivateProvider(provider).extractTag(text, 'test');
+            const result = extractTag(text, 'test');
 
             expect(result).toContain('line 1');
             expect(result).toContain('line 2');
@@ -519,7 +525,7 @@ describe('Azure OpenAI Provider 知识点重新标注', () => {
 
         const tags = await provider.suggestKnowledgeTags({ questionText: '题目', subject: '数学', allowedTags: ['相遇问题'] });
 
-        expect(tags).toEqual({ tags: ['相遇问题'], difficultyStars: null });
+        expect(tags).toEqual({ tags: ['相遇问题'], difficultyStars: null, questionType: null });
     });
 });
 
@@ -564,6 +570,16 @@ describe('Azure OpenAI Provider 修复 LaTeX', () => {
         const provider = new AzureOpenAIProvider({ apiKey: 'test-key', endpoint: 'https://test.openai.azure.com', deploymentName: 'gpt-4o' });
 
         expect(await provider.fixLatex(latexInput)).toEqual({ answerText: '$\\frac{1}{2}$' });
+    });
+});
+
+describe('Azure OpenAI Provider 修正题目文字', () => {
+    it('解析修正结果', async () => {
+        mockAzureCompletionCreate.mockResolvedValue({ choices: [{ finish_reason: 'stop', message: { content: '{"questions":[{"id":"q1","text":"100公顷","uncertain":[]}]}' } }] });
+        const provider = new AzureOpenAIProvider({ apiKey: 'test-key', endpoint: 'https://test.openai.azure.com', deploymentName: 'gpt-4o' });
+
+        expect(await provider.fixQuestionText([{ id: 'q1', text: '100公项' }])).toEqual([{ id: 'q1', text: '100公顷', uncertain: [] }]);
+        expect(JSON.parse(mockAzureCompletionCreate.mock.calls.at(-1)?.[0].messages[1].content).data.questions[0].text).toBe('100公项');
     });
 });
 
@@ -614,7 +630,7 @@ describe('请求材料边界与标签约束回归', () => {
         expect(result.knowledgePoints).toEqual(['加法']);
         const request = mockAzureCompletionCreate.mock.calls.at(-1)?.[0];
         expect(request.messages[0].content).not.toContain(question);
-        expect(request.messages[0].content).toContain('9 个 XML 标签');
+        expect(request.messages[0].content).toContain('10 个 XML 标签');
         expect(JSON.parse(request.messages[1].content).data.questionText).toBe(question);
         expect(JSON.parse(request.messages[1].content).data.tagOptions.candidateTags).toEqual(candidates);
         const empty = await provider.reanswerQuestion(question, 'zh', '数学', undefined, null, { subjectName: '数学', tags: [] });

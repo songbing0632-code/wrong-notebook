@@ -5,15 +5,18 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
+const clientOptions = vi.hoisted(() => vi.fn());
 const mockCompletionCreate = vi.hoisted(() => vi.fn());
 
 // Mock OpenAI SDK
-vi.mock('openai', () => {
+vi.mock('openai', async () => {
+    const { sdkMethod } = await import('../../helpers/sdk-response');
     return {
         default: class MockOpenAI {
+            constructor(options: unknown) { clientOptions(options); }
             chat = {
                 completions: {
-                    create: mockCompletionCreate,
+                    create: sdkMethod(mockCompletionCreate),
                 },
             };
         },
@@ -52,11 +55,9 @@ vi.mock('@/lib/ai/tag-service', () => ({
 
 // Delayed import to ensure mocks are applied
 import { OpenAIProvider } from '@/lib/ai/openai-provider';
-import type { ParsedQuestion } from '@/lib/ai/types';
+import { parseQuestionResponse } from '@/lib/ai/response-parser';
 
 type PrivateOpenAIProvider = {
-    parseResponse(text: string): ParsedQuestion;
-    extractTag(text: string, tagName: string): string | null;
     handleError(error: unknown): never;
 };
 
@@ -75,14 +76,60 @@ describe('OpenAI Provider 响应解析', () => {
         });
     });
 
-    describe('parseResponse', () => {
+    it('把账号指定的请求实现传给 SDK', () => {
+        const transport = vi.fn();
+        new OpenAIProvider({ apiKey: 'test-key' }, transport);
+        expect(clientOptions).toHaveBeenLastCalledWith(expect.objectContaining({ fetch: transport }));
+    });
+
+    describe('parseQuestionResponse', () => {
         it('举一反三清理题号和分值，拒绝返回选择题', async () => {
             const response = (question: string) => ({ choices: [{ finish_reason: 'stop', message: { content: `<question_text>${question}</question_text><answer_text>4</answer_text><analysis>计算</analysis><subject>数学</subject>` } }] });
             mockCompletionCreate.mockResolvedValue(response('1. （5分）求 2+2 的值。'));
             expect((await provider.generateSimilarQuestion('原题', [])).questionText).toBe('求 2+2 的值。');
             expect(mockCompletionCreate.mock.calls[0][0].messages[0].content).toContain('只能生成填空题或解答题');
+            // 总时限的中止信号随请求传给 SDK，超时后连同 SDK 内部重试一起停止
+            expect(mockCompletionCreate.mock.calls[0][1]?.signal).toBeInstanceOf(AbortSignal);
             mockCompletionCreate.mockResolvedValue(response('求和。\nA. 2\nB. 4'));
             await expect(provider.generateSimilarQuestion('原题', [])).rejects.toThrow('AI_RESPONSE_ERROR');
+        });
+
+        it('按设置发送 reasoning_effort（含 xhigh 与新模型 max_completion_tokens），未设置时不发送', async () => {
+            const response = { choices: [{ finish_reason: 'stop', message: { content: '<question_text>Q</question_text><answer_text>A</answer_text><analysis>An</analysis><subject>数学</subject>' } }] };
+            mockCompletionCreate.mockResolvedValue(response);
+            await new OpenAIProvider({ apiKey: 'test-key', model: 'gpt-6.2-sol', thinkingLevel: 'xhigh' }).generateSimilarQuestion('原题', []);
+            expect(mockCompletionCreate.mock.calls[0][0].reasoning_effort).toBe('xhigh');
+            expect(mockCompletionCreate.mock.calls[0][0].max_completion_tokens).toBe(128000);
+            expect(mockCompletionCreate.mock.calls[0][0]).not.toHaveProperty('max_tokens');
+
+            mockCompletionCreate.mockClear();
+            mockCompletionCreate.mockResolvedValue(response);
+            await new OpenAIProvider({ apiKey: 'test-key', model: 'glm-5.4', thinkingLevel: 'medium' }).generateSimilarQuestion('原题', []);
+            expect(mockCompletionCreate.mock.calls[0][0].reasoning_effort).toBe('high');
+
+            mockCompletionCreate.mockClear();
+            mockCompletionCreate.mockResolvedValue(response);
+            await new OpenAIProvider({ apiKey: 'test-key', model: 'grok-4.7', thinkingLevel: 'xhigh' }).generateSimilarQuestion('原题', []);
+            expect(mockCompletionCreate.mock.calls[0][0].reasoning_effort).toBe('xhigh');
+            expect(mockCompletionCreate.mock.calls[0][0].max_completion_tokens).toBe(262144);
+            expect(mockCompletionCreate.mock.calls[0][0]).not.toHaveProperty('max_tokens');
+
+            mockCompletionCreate.mockClear();
+            mockCompletionCreate.mockResolvedValue(response);
+            await new OpenAIProvider({ apiKey: 'test-key', baseUrl: 'https://api.xiaomimimo.com/v1', model: 'mimo-v2.6-pro', thinkingLevel: 'none' }).generateSimilarQuestion('原题', []);
+            expect(mockCompletionCreate.mock.calls[0][0]).toMatchObject({ thinking: { type: 'disabled' } });
+            expect(mockCompletionCreate.mock.calls[0][0]).not.toHaveProperty('reasoning_effort');
+
+            mockCompletionCreate.mockClear();
+            mockCompletionCreate.mockResolvedValue(response);
+            await new OpenAIProvider({ apiKey: 'test-key', baseUrl: 'https://tokenhub.tencentmaas.com/v1', model: 'hy4', thinkingLevel: 'none' }).generateSimilarQuestion('原题', []);
+            expect(mockCompletionCreate.mock.calls[0][0].reasoning_effort).toBe('no_think');
+
+            mockCompletionCreate.mockClear();
+            mockCompletionCreate.mockResolvedValue(response);
+            await new OpenAIProvider({ apiKey: 'test-key', model: 'gpt-4o' }).generateSimilarQuestion('原题', []);
+            expect(mockCompletionCreate.mock.calls[0][0]).not.toHaveProperty('reasoning_effort');
+            expect(mockCompletionCreate.mock.calls[0][0].max_tokens).toBe(16384);
         });
 
         it.each([
@@ -95,11 +142,11 @@ describe('OpenAI Provider 响应解析', () => {
         });
         it('解析配图标签，SVG 经净化', () => {
             const base = '<question_text>Q</question_text><answer_text>A</answer_text><analysis>An</analysis><subject>数学</subject>';
-            const parsed = asPrivateProvider(provider).parseResponse(base + '<has_figure>true</has_figure><figure_svg><svg onload="x()"><rect width="1" height="1"/></svg></figure_svg>');
+            const parsed = parseQuestionResponse(base + '<has_figure>true</has_figure><figure_svg><svg onload="x()"><rect width="1" height="1"/></svg></figure_svg>');
             expect(parsed.hasFigure).toBe(true);
             expect(parsed.figureSvg).toContain('<rect');
             expect(parsed.figureSvg).not.toContain('onload');
-            expect(asPrivateProvider(provider).parseResponse(base)).toMatchObject({ hasFigure: false, figureSvg: null });
+            expect(parseQuestionResponse(base)).toMatchObject({ hasFigure: false, figureSvg: null });
         });
 
         it('举一反三时把原题配图放进提示词，并解析新题配图', async () => {
@@ -125,10 +172,10 @@ describe('OpenAI Provider 响应解析', () => {
 
         it('解析难度星级标签，缺失或非法时为 null', () => {
             const base = '<question_text>Q</question_text><answer_text>A</answer_text><analysis>An</analysis><subject>数学</subject>';
-            expect(asPrivateProvider(provider).parseResponse(base + '<difficulty_stars>4</difficulty_stars>').difficultyStars).toBe(4);
-            expect(asPrivateProvider(provider).parseResponse(base + '<difficulty_stars>★★</difficulty_stars>').difficultyStars).toBe(2);
-            expect(asPrivateProvider(provider).parseResponse(base).difficultyStars).toBeNull();
-            expect(asPrivateProvider(provider).parseResponse(base + '<difficulty_stars>9</difficulty_stars>').difficultyStars).toBeNull();
+            expect(parseQuestionResponse(base + '<difficulty_stars>4</difficulty_stars>').difficultyStars).toBe(4);
+            expect(parseQuestionResponse(base + '<difficulty_stars>★★</difficulty_stars>').difficultyStars).toBe(2);
+            expect(parseQuestionResponse(base).difficultyStars).toBeNull();
+            expect(parseQuestionResponse(base + '<difficulty_stars>9</difficulty_stars>').difficultyStars).toBeNull();
         });
 
         it('应该正确解析包含所有必需标签的响应', () => {
@@ -141,7 +188,7 @@ describe('OpenAI Provider 响应解析', () => {
 <requires_image>true</requires_image>
             `.trim();
 
-            const result = asPrivateProvider(provider).parseResponse(mockResponse);
+            const result = parseQuestionResponse(mockResponse);
 
             expect(result.questionText).toBe('求函数 f(x) = x^2 的最小值');
             expect(result.answerText).toBe('最小值为 0');
@@ -162,7 +209,7 @@ describe('OpenAI Provider 响应解析', () => {
 <mistake_analysis>移项后没有正确处理常数项。</mistake_analysis>
             `.trim();
 
-            const result = asPrivateProvider(provider).parseResponse(mockResponse);
+            const result = parseQuestionResponse(mockResponse);
 
             expect(result.wrongAnswerText).toBe('x = 4');
             expect(result.mistakeStatus).toBe('wrong_attempt');
@@ -176,7 +223,7 @@ describe('OpenAI Provider 响应解析', () => {
 <analysis>测试解析</analysis>
             `.trim();
 
-            const result = asPrivateProvider(provider).parseResponse(mockResponse);
+            const result = parseQuestionResponse(mockResponse);
 
             expect(result.wrongAnswerText).toBe('');
             expect(result.mistakeAnalysis).toBe('');
@@ -192,7 +239,7 @@ describe('OpenAI Provider 响应解析', () => {
 <mistake_status>unknown</mistake_status>
             `.trim();
 
-            const result = asPrivateProvider(provider).parseResponse(mockResponse);
+            const result = parseQuestionResponse(mockResponse);
 
             expect(result.wrongAnswerText).toBe('错误解答');
             expect(result.mistakeStatus).toBe('wrong_attempt');
@@ -204,7 +251,7 @@ describe('OpenAI Provider 响应解析', () => {
 <answer_text>测试答案</answer_text>
             `.trim();
 
-            expect(() => asPrivateProvider(provider).parseResponse(mockResponse)).toThrow('Missing critical XML tags');
+            expect(() => parseQuestionResponse(mockResponse)).toThrow('Missing critical XML tags');
         });
     });
 });
@@ -284,6 +331,11 @@ describe('OpenAI Provider 错误处理', () => {
             expect(() => asPrivateProvider(provider).handleError(networkError)).toThrow('AI_CONNECTION_FAILED');
         });
 
+        it('应该将 undici 连接中断转换为 AI_CONNECTION_FAILED', () => {
+            const terminated = new TypeError('terminated');
+            expect(() => asPrivateProvider(provider).handleError(terminated)).toThrow('AI_CONNECTION_FAILED');
+        });
+
         it('应该将认证错误转换为 AI_AUTH_ERROR', () => {
             const authError = new Error('Unauthorized: Invalid API key');
             expect(() => asPrivateProvider(provider).handleError(authError)).toThrow('AI_AUTH_ERROR');
@@ -292,6 +344,16 @@ describe('OpenAI Provider 错误处理', () => {
         it('应该将 JSON 解析错误转换为 AI_RESPONSE_ERROR', () => {
             const parseError = new Error('Invalid JSON format');
             expect(() => asPrivateProvider(provider).handleError(parseError)).toThrow('AI_RESPONSE_ERROR');
+        });
+
+        it('应该将标签缺失转换为 AI_RESPONSE_ERROR', () => {
+            const missingTags = new Error('Invalid AI response: Missing critical XML tags (<question_text>, <answer_text>, or <analysis>)');
+            expect(() => asPrivateProvider(provider).handleError(missingTags)).toThrow('AI_RESPONSE_ERROR');
+        });
+
+        it('应该将空正文转换为 AI_RESPONSE_ERROR', () => {
+            const empty = new Error('Empty response from AI');
+            expect(() => asPrivateProvider(provider).handleError(empty)).toThrow('AI_RESPONSE_ERROR');
         });
 
         it('未知错误应该转换为 AI_UNKNOWN_ERROR', () => {
@@ -357,28 +419,49 @@ describe('OpenAI Provider 知识点重新标注', () => {
 
         const tags = await provider.suggestKnowledgeTags({ questionText: '题目', subject: '数学', allowedTags: ['植树问题'] });
 
-        expect(tags).toEqual({ tags: ['植树问题'], difficultyStars: null });
+        expect(tags).toEqual({ tags: ['植树问题'], difficultyStars: null, questionType: null });
     });
 });
 
-describe('OpenAI Provider 推理模型截断重试', () => {
-    it('重新解题时思考耗尽额度后用更大上限重试并成功', async () => {
-        const provider = new OpenAIProvider({ apiKey: 'test-key', model: 'minimax-latest' });
-        mockCompletionCreate
-            .mockResolvedValueOnce({ choices: [{ finish_reason: 'length', message: { content: '' } }] })
-            .mockResolvedValueOnce({ choices: [{ finish_reason: 'stop', message: { content: '<answer_text>x = 2</answer_text><analysis>移项</analysis><knowledge_points>方程</knowledge_points>' } }] });
+describe('OpenAI Provider 输出上限', () => {
+    it('推理模型首次就按模型的最大输出请求，只调用一次', async () => {
+        mockCompletionCreate.mockReset();
+        const answer = { choices: [{ finish_reason: 'stop', message: { content: '<answer_text>x = 2</answer_text><analysis>移项</analysis><knowledge_points>方程</knowledge_points>' } }] };
+        mockCompletionCreate.mockResolvedValue(answer);
 
-        const result = await provider.reanswerQuestion('求解 2x + 3 = 7', 'zh');
-
-        expect(result.answerText).toBe('x = 2');
-        expect(mockCompletionCreate.mock.calls.map((args) => args[0].max_tokens)).toEqual([8192, 65536]);
+        expect((await new OpenAIProvider({ apiKey: 'test-key', model: 'MiniMax-M3.1-Flash' }).reanswerQuestion('求解 2x + 3 = 7', 'zh')).answerText).toBe('x = 2');
+        // 未收录的模型用默认上限
+        await new OpenAIProvider({ apiKey: 'test-key', model: 'minimax-latest' }).reanswerQuestion('求解 2x + 3 = 7', 'zh');
+        expect(mockCompletionCreate.mock.calls.map((args) => args[0].max_tokens)).toEqual([128000, 262144]);
+        mockCompletionCreate.mockReset();
     });
 
-    it('重试后仍为空时返回 AI_OUTPUT_TRUNCATED 而不是未知错误', async () => {
+    it('用满上限仍为空时返回 AI_OUTPUT_TRUNCATED 而不是未知错误', async () => {
         const provider = new OpenAIProvider({ apiKey: 'test-key', model: 'minimax-latest' });
         mockCompletionCreate.mockResolvedValue({ choices: [{ finish_reason: 'length', message: { content: '' } }] });
 
         await expect(provider.reanswerQuestion('题目', 'zh')).rejects.toThrow('AI_OUTPUT_TRUNCATED');
+        mockCompletionCreate.mockReset();
+    });
+
+    it('未知模型拒绝 max_tokens 时自动切换为 max_completion_tokens 重试并记住', async () => {
+        mockCompletionCreate.mockReset();
+        const answer = { choices: [{ finish_reason: 'stop', message: { content: '<answer_text>x = 2</answer_text><analysis>移项</analysis><knowledge_points>方程</knowledge_points>' } }] };
+        mockCompletionCreate
+            .mockRejectedValueOnce(new Error("400 Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead."))
+            .mockResolvedValueOnce(answer);
+
+        const provider = new OpenAIProvider({ apiKey: 'test-key', model: 'custom-reasoning-deploy' });
+        expect((await provider.reanswerQuestion('求解 2x + 3 = 7', 'zh')).answerText).toBe('x = 2');
+        expect(mockCompletionCreate.mock.calls[0][0]).toHaveProperty('max_tokens', 262144);
+        expect(mockCompletionCreate.mock.calls[1][0]).toHaveProperty('max_completion_tokens', 262144);
+        expect(mockCompletionCreate.mock.calls[1][0]).not.toHaveProperty('max_tokens');
+
+        mockCompletionCreate.mockClear();
+        mockCompletionCreate.mockResolvedValueOnce(answer);
+        await provider.reanswerQuestion('求解 2x + 3 = 7', 'zh');
+        expect(mockCompletionCreate.mock.calls[0][0]).toHaveProperty('max_completion_tokens', 262144);
+        expect(mockCompletionCreate.mock.calls[0][0]).not.toHaveProperty('max_tokens');
         mockCompletionCreate.mockReset();
     });
 });
@@ -436,7 +519,8 @@ describe('OpenAI Provider 补写语音讲解稿', () => {
         expect(await provider.generateSvgNarration('求三角形面积', '6', '底乘高除以二', narrationSvg)).toEqual(expectedNarration);
 
         const request = mockCompletionCreate.mock.calls[0][0];
-        expect(request.max_tokens).toBe(4096);
+        // gpt-4o 的最大输出
+        expect(request.max_tokens).toBe(16384);
         expect(JSON.parse(request.messages[1].content).data.questionText).toBe('求三角形面积');
         expect(JSON.parse(request.messages[1].content).data.analysis).toBe('底乘高除以二');
         expect(request.messages[0].content).toContain('总时长约 3 秒');
@@ -458,6 +542,27 @@ describe('OpenAI Provider 修复 LaTeX', () => {
 
         expect(await provider.fixLatex(latexInput)).toEqual({ answerText: '$\\frac{1}{2}$' });
         expect(JSON.parse(mockCompletionCreate.mock.calls.at(-1)?.[0].messages[1].content).data.fields.answerText).toEqual(latexInput.answerText);
+    });
+});
+
+describe('OpenAI Provider 修正题目文字', () => {
+    it('题目放在数据消息中，解析修正结果', async () => {
+        mockCompletionCreate.mockResolvedValue({ choices: [{ finish_reason: 'stop', message: { content: '{"questions":[{"id":"q1","text":"100公顷","uncertain":[]}]}' } }] });
+        const provider = new OpenAIProvider({ apiKey: 'test-key', model: 'gpt-4o' });
+
+        expect(await provider.fixQuestionText([{ id: 'q1', text: '100公项' }])).toEqual([{ id: 'q1', text: '100公顷', uncertain: [] }]);
+        const request = mockCompletionCreate.mock.calls.at(-1)?.[0];
+        expect(request.messages[0].content).toContain('【文字修正输出协议】');
+        expect(JSON.parse(request.messages[1].content).data.questions).toEqual([{ id: 'q1', text: '100公项' }]);
+        expect(request.max_tokens).toBe(16384);
+    });
+
+    it('网关返回 200 但 choices 为空时按空响应报错，不抛类型错误', async () => {
+        mockCompletionCreate.mockResolvedValue({ choices: null });
+        const provider = new OpenAIProvider({ apiKey: 'test-key', model: 'gpt-4o' });
+
+        await expect(provider.fixQuestionText([{ id: 'q1', text: '100公项' }])).rejects.toThrow('AI_RESPONSE_ERROR');
+        expect(mockCompletionCreate.mock.calls.at(-1)?.[0].messages).toBeDefined();
     });
 });
 
@@ -512,10 +617,78 @@ describe('请求材料边界与标签约束回归', () => {
         expect(result.knowledgePoints).toEqual(['加法']);
         const request = mockCompletionCreate.mock.calls.at(-1)?.[0];
         expect(request.messages[0].content).not.toContain(question);
-        expect(request.messages[0].content).toContain('9 个 XML 标签');
+        expect(request.messages[0].content).toContain('10 个 XML 标签');
         expect(JSON.parse(request.messages[1].content).data.questionText).toBe(question);
         expect(JSON.parse(request.messages[1].content).data.tagOptions.candidateTags).toEqual(candidates);
         const empty = await provider.reanswerQuestion(question, 'zh', '数学', undefined, null, { subjectName: '数学', tags: [] });
         expect(empty.knowledgePoints).toEqual([]);
+    });
+});
+
+describe('OpenAI Provider 用量与请求 ID', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+    });
+
+    const gradingReply = { choices: [{ finish_reason: 'stop', message: { content: '{"correct":true,"reason":"一致"}' } }] };
+    const gradingInput = { questionText: '1+1', answerText: '2', userAnswer: '2' };
+
+    it('记录 token 用量、实际模型，网关请求 ID 优先于上游请求 ID', async () => {
+        const { withHeaders } = await import('../../helpers/sdk-response');
+        mockCompletionCreate.mockResolvedValue(withHeaders(
+            { ...gradingReply, model: 'gpt-4o-2026-08-01', usage: { prompt_tokens: 321, completion_tokens: 45, total_tokens: 366 } },
+            { 'X-Request-Id': 'upstream-1', 'X-Oneapi-Request-Id': 'gateway-1' },
+        ));
+        const provider = new OpenAIProvider({ apiKey: 'test-key', model: 'gpt-4o' });
+        const observer = vi.fn();
+        provider.observeCompletions(observer);
+
+        await provider.gradeAnswer(gradingInput);
+
+        expect(observer).toHaveBeenCalledWith(expect.objectContaining({
+            task: 'grading',
+            status: 'succeeded',
+            usage: { inputTokens: 321, outputTokens: 45 },
+            model: 'gpt-4o-2026-08-01',
+            requestId: 'gateway-1',
+        }));
+    });
+
+    it('服务商未返回用量和请求 ID 时记录配置的模型', async () => {
+        mockCompletionCreate.mockResolvedValue(gradingReply);
+        const provider = new OpenAIProvider({ apiKey: 'test-key', model: 'gpt-4o' });
+        const observer = vi.fn();
+        provider.observeCompletions(observer);
+
+        await provider.gradeAnswer(gradingInput);
+
+        const event = observer.mock.calls[0][0];
+        expect(event).toMatchObject({ status: 'succeeded', model: 'gpt-4o' });
+        expect(event.usage).toBeUndefined();
+        expect(event.requestId).toBeUndefined();
+    });
+
+    it('LongCat 直连请求也记录用量和请求 ID', async () => {
+        const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+            choices: [{ finish_reason: 'stop', message: { content: '<question_text>题</question_text><answer_text>答</answer_text><analysis>析</analysis><subject>数学</subject>' } }],
+            usage: { prompt_tokens: 900, completion_tokens: 80 },
+        }), { status: 200, headers: { 'x-request-id': 'longcat-1' } }));
+        vi.stubGlobal('fetch', fetchMock);
+        try {
+            const provider = new OpenAIProvider({ apiKey: 'test-key', model: 'LongCat-Flash', baseUrl: 'https://api.longcat.chat/openai/v1' });
+            const observer = vi.fn();
+            provider.observeCompletions(observer);
+
+            await provider.analyzeImage('QUJD', 'image/png');
+
+            expect(fetchMock).toHaveBeenCalledTimes(1);
+            expect(observer).toHaveBeenCalledWith(expect.objectContaining({
+                task: 'analyze',
+                usage: { inputTokens: 900, outputTokens: 80 },
+                requestId: 'longcat-1',
+            }));
+        } finally {
+            vi.unstubAllGlobals();
+        }
     });
 });

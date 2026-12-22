@@ -1,329 +1,147 @@
 "use client";
 
-import { useCallback, useState, useEffect } from "react";
-import { useDropzone } from "react-dropzone";
-import { Card, CardContent } from "@/components/ui/card";
+import { Camera, FileUp, Images } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { UploadCloud, Loader2, Monitor, ClipboardPaste } from "lucide-react";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { useLanguage } from "@/contexts/LanguageContext";
-import { frontendLogger } from "@/lib/frontend-logger";
-import { toast } from "@/lib/feedback";
-import { useIsClient } from "@/lib/use-is-client";
-
-// 添加 CaptureController 类型声明
-declare global {
-    interface CaptureController {
-        setFocusBehavior(behavior: 'no-focus-change' | 'focus-capturing-application'): void;
-    }
-
-    interface Window {
-        CaptureController: {
-            new(): CaptureController;
-        };
-    }
-}
+import { useUploadZone, isScreenshotSupported } from "@/lib/hooks/use-upload-files";
+import { DragDropArea } from "./upload-zone/drag-drop-area";
+import { HiddenFileInputs, ImageSourceButtons } from "./upload-zone/image-source-buttons";
+import { PasteButton, ScreenshotButton } from "./upload-zone/paste-screenshot-buttons";
 
 interface UploadZoneProps {
     onImageSelect: (file: File) => void;  // 改为传递 File 对象
     isAnalyzing: boolean;
+    /** 一次选择多张图片时交给父组件排队；不传则逐张按第一张处理 */
+    onImagesSelect?: (files: File[]) => void;
+    /** 错题来源（选填） */
+    source?: string;
+    onSourceChange?: (source: string) => void;
+    /** 手机端极简拍照模式：仅保留主拍照按钮与轻量相册/文件导入入口，隐藏拖拽区与桌面工具 */
+    mobileCaptureOnly?: boolean;
+    /** 手机端点击弱化的「导入文件」入口时切换到题库文件导入面板 */
+    onOpenFileImport?: () => void;
 }
 
-export function UploadZone({ onImageSelect, isAnalyzing }: UploadZoneProps) {
+export function UploadZone({
+    onImageSelect,
+    onImagesSelect,
+    isAnalyzing,
+    source = "",
+    onSourceChange,
+    mobileCaptureOnly = false,
+    onOpenFileImport,
+}: UploadZoneProps) {
     const { t } = useLanguage();
-    const [isScreenshotting, setIsScreenshotting] = useState(false);
-    // 确保只在客户端渲染屏幕截图功能
-    const isClient = useIsClient();
+    const zone = useUploadZone({ onImageSelect, onImagesSelect, isAnalyzing });
 
-    useEffect(() => {
-        // 请求通知权限
-        if ('Notification' in window && Notification.permission === 'default') {
-            Notification.requestPermission();
-        }
-    }, []);
+    if (mobileCaptureOnly) {
+        return (
+            <div className="flex flex-col items-center gap-4 py-4" data-testid="mobile-capture-zone">
+                <HiddenFileInputs
+                    cameraInput={zone.cameraInput}
+                    albumInput={zone.albumInput}
+                    fileInput={zone.fileInput}
+                    handlePicked={zone.handlePicked}
+                    allowMultiple={Boolean(onImagesSelect)}
+                />
+                <Button
+                    type="button"
+                    size="lg"
+                    disabled={zone.isAnalyzing}
+                    onClick={() => zone.openSource("camera")}
+                    className="flex h-36 w-full max-w-sm flex-col items-center justify-center gap-2 rounded-2xl shadow-md"
+                    data-testid="mobile-camera-cta"
+                >
+                    <Camera className="h-10 w-10" />
+                    <span className="text-lg font-semibold">{t.upload.mobileCameraCta}</span>
+                    <span className="text-xs font-normal opacity-90">{t.upload.mobileCameraHint}</span>
+                </Button>
+                <div className="flex flex-wrap items-center justify-center gap-2.5">
+                    <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={zone.isAnalyzing}
+                        onClick={() => zone.openSource("album")}
+                        className="rounded-full px-5"
+                        data-testid="mobile-album-cta"
+                    >
+                        <Images className="mr-1.5 h-4 w-4" />
+                        {t.upload.album}
+                    </Button>
+                    {onOpenFileImport && (
+                        <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            disabled={zone.isAnalyzing}
+                            onClick={onOpenFileImport}
+                            className="rounded-full px-4 text-muted-foreground hover:text-foreground"
+                            data-testid="mobile-file-import-cta"
+                        >
+                            <FileUp className="mr-1.5 h-4 w-4" />
+                            {t.upload.mobileFileImport}
+                        </Button>
+                    )}
+                </div>
+            </div>
+        );
+    }
 
-    const onDrop = useCallback(
-        (acceptedFiles: File[]) => {
-            const file = acceptedFiles[0];
-            if (file) {
-                // 直接传递 File 对象，让父组件处理压缩
-                onImageSelect(file);
-            }
-        },
-        [onImageSelect]
-    );
-
-    const { getRootProps, getInputProps, isDragActive } = useDropzone({
-        onDrop,
-        accept: {
-            "image/*": [".jpeg", ".jpg", ".png"],
-        },
-        maxFiles: 1,
-        disabled: isAnalyzing,
-    });
-    // 将剪贴板中的图片 Blob 转为 File 并交给父组件
-    const selectClipboardImage = useCallback(
-        (blob: Blob) => {
-            const type = blob.type || "image/png";
-            const ext = type.split("/")[1] || "png";
-            const file = blob instanceof File && blob.name
-                ? blob
-                : new File([blob], `clipboard-${Date.now()}.${ext}`, { type });
-            onImageSelect(file);
-        },
-        [onImageSelect]
-    );
-
-    // 监听 Ctrl/Cmd+V 粘贴图片
-    useEffect(() => {
-        const handlePaste = (event: ClipboardEvent) => {
-            if (isAnalyzing) return;
-
-            // 在输入框中粘贴时不拦截
-            const target = event.target as HTMLElement | null;
-            if (target && (target.isContentEditable || ["INPUT", "TEXTAREA"].includes(target.tagName))) {
-                return;
-            }
-
-            const items = Array.from(event.clipboardData?.items ?? []);
-            const imageItem = items.find((item) => item.kind === "file" && item.type.startsWith("image/"));
-            const file = imageItem?.getAsFile();
-            if (!file) return;
-
-            event.preventDefault();
-            selectClipboardImage(file);
-        };
-
-        window.addEventListener("paste", handlePaste);
-        return () => window.removeEventListener("paste", handlePaste);
-    }, [isAnalyzing, selectClipboardImage]);
-
-    // 检查是否支持通过按钮读取剪贴板（需要安全上下文）
-    const isClipboardReadSupported = () => {
-        return isClient &&
-            typeof navigator !== 'undefined' &&
-            !!navigator.clipboard &&
-            typeof navigator.clipboard.read === 'function';
-    };
-
-    // 点击按钮读取剪贴板图片
-    const handleClipboardRead = async () => {
-        if (!isClipboardReadSupported()) {
-            toast.warning(t.upload.pasteNotSupported);
-            return;
-        }
-
-        try {
-            const clipboardItems = await navigator.clipboard.read();
-            for (const item of clipboardItems) {
-                const imageType = item.types.find((type) => type.startsWith("image/"));
-                if (imageType) {
-                    const blob = await item.getType(imageType);
-                    selectClipboardImage(blob);
-                    return;
-                }
-            }
-            toast.warning(t.upload.pasteNoImage);
-        } catch (error) {
-            frontendLogger.warn('[UploadZone]', 'Clipboard read failed', {
-                error: error instanceof Error ? error.message : String(error),
-            });
-            if (error instanceof Error && error.name === 'NotAllowedError') {
-                toast.warning(t.upload.pastePermissionDenied);
-            } else {
-                toast.error(t.upload.pasteFailed);
-            }
-        }
-    };
-
-    // 检查是否支持屏幕截图
-    const isScreenshotSupported = () => {
-        return isClient &&
-            typeof navigator !== 'undefined' &&
-            'mediaDevices' in navigator &&
-            'getDisplayMedia' in navigator.mediaDevices;
-    };
-    // 屏幕截图功能
-    const handleScreenshot = async () => {
-        if (!isScreenshotSupported()) {
-            toast.warning(t.upload.screenshotNotSupported);
-            return;
-        }
-
-        setIsScreenshotting(true);
-
-        try {
-            // 创建 CaptureController 来控制焦点行为
-            let controller: CaptureController | undefined;
-            if ('CaptureController' in window) {
-                controller = new window.CaptureController();
-            }
-
-            // 请求屏幕共享权限，优先当前标签页
-            const displayMediaOptions: DisplayMediaStreamOptions & {
-                preferCurrentTab?: boolean;
-                controller?: CaptureController;
-            } = {
-                video: true,
-                audio: false,
-                preferCurrentTab: false,  // 优先显示"此标签页"选项
-            };
-
-            if (controller) {
-                displayMediaOptions.controller = controller;
-            }
-
-            const stream = await navigator.mediaDevices.getDisplayMedia(displayMediaOptions);
-
-            // 获取视频轨道并检查捕获类型
-            const [videoTrack] = stream.getVideoTracks();
-            const settings = videoTrack.getSettings();
-            const displaySurface = settings.displaySurface;  // 'browser' 表示标签页
-
-            // 如果是标签页或窗口，设置不切换焦点
-            if (controller && (displaySurface === 'browser' || displaySurface === 'window')) {
-                try {
-                    controller.setFocusBehavior('no-focus-change');  // 关键：不切换焦点到选中标签页
-                    frontendLogger.info('[UploadZone]', 'Screenshot focus behavior set to no-change', undefined, { sendToBackend: false });
-                } catch (e) {
-                    frontendLogger.warn('[UploadZone]', 'Unable to set screenshot focus behavior', { error: e });
-                }
-            }
-
-            // 创建视频元素
-            const video = document.createElement('video');
-            video.srcObject = stream;
-            video.muted = true;
-            video.autoplay = true;
-            video.playsInline = true;
-
-            // 等待视频准备并播放
-            await new Promise<void>((resolve, reject) => {
-                video.onloadedmetadata = () => {
-                    video.play().then(() => {
-                        resolve();
-                    }).catch(reject);
-                };
-                video.onerror = reject;
-            });
-
-            // 等待一帧渲染（确保稳定）
-            await new Promise(resolve => setTimeout(resolve, 500));
-
-            // 检查视频尺寸
-            if (video.videoWidth === 0 || video.videoHeight === 0) {
-                throw new Error('视频没有有效尺寸');
-            }
-
-            // 创建canvas并捕获
-            const canvas = document.createElement('canvas');
-            canvas.width = video.videoWidth;
-            canvas.height = video.videoHeight;
-
-            const ctx = canvas.getContext('2d');
-            if (!ctx) {
-                throw new Error('无法获取canvas上下文');
-            }
-
-            // 绘制视频帧
-            ctx.drawImage(video, 0, 0);
-
-            // 停止屏幕共享
-            stream.getTracks().forEach(track => track.stop());
-
-            // 转换为blob并创建文件
-            canvas.toBlob((blob) => {
-                if (blob) {
-                    const file = new File([blob], `screenshot-${Date.now()}.png`, {
-                        type: 'image/png'
-                    });
-                    onImageSelect(file);
-                    frontendLogger.info('[UploadZone]', 'Screenshot captured', undefined, { sendToBackend: false });
-                } else {
-                    toast.error('截图转换失败');
-                }
-            }, 'image/png', 1.0);
-
-        } catch (error) {
-            frontendLogger.error('[UploadZone]', 'Screenshot failed', { error });
-            if (error instanceof Error) {
-                if (error.name === 'NotAllowedError') {
-                    toast.warning(t.upload.screenshotPermissionDenied);
-                } else {
-                    toast.error(`${t.upload.screenshotFailed}: ${error.message}`);
-                }
-            }
-        } finally {
-            setIsScreenshotting(false);
-        }
-    };
     return (
         <div className="space-y-4">
-            <Card
-                {...getRootProps()}
-                className={`group cursor-pointer rounded-2xl border-2 border-dashed shadow-none transition-all hover:border-primary/60 hover:bg-accent/40 ${isDragActive ? "border-primary bg-accent/60" : "border-border bg-card"
-                    }`}
-            >
-                <CardContent className="flex min-h-[260px] flex-col items-center justify-center space-y-4 py-10 text-center md:min-h-[300px]">
-                    <input {...getInputProps()} />
-                    <div className="rounded-2xl bg-accent p-4 text-primary transition-transform group-hover:scale-105">
-                        {isAnalyzing ? (
-                            <Loader2 className="h-10 w-10 animate-spin" />
-                        ) : (
-                            <UploadCloud className="h-10 w-10" />
-                        )}
-                    </div>
-                    <div className="space-y-1">
-                        <h3 className="text-lg font-semibold">
-                            {isAnalyzing ? t.app.analyzing : t.upload.analyze}
-                        </h3>
-                        <p className="text-sm text-muted-foreground">
-                            {isAnalyzing ? t.app.analyzing : t.app.dragDrop}
-                        </p>
-                        <p className="mt-2 text-xs text-muted-foreground">
-                            {t.upload.support}
-                        </p>
-                    </div>
-                </CardContent>
-            </Card>
-            <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-start justify-center gap-4">
-            {/* 剪贴板粘贴按钮 - 只在客户端渲染 */}
-            {isClient && (
-                <div className="flex flex-col items-center gap-2">
-                    <Button
-                        variant="outline"
-                        onClick={handleClipboardRead}
+            {onSourceChange && (
+                <div className="space-y-2">
+                    <Label htmlFor="photo-source">{t.upload.sourceLabel || "Question source"}</Label>
+                    <Input
+                        id="photo-source"
+                        value={source}
+                        onChange={(event) => onSourceChange(event.target.value)}
+                        placeholder={t.upload.sourcePlaceholder || "e.g. Midterm exam (optional)"}
+                        maxLength={200}
                         disabled={isAnalyzing}
-                        className="flex items-center gap-2 w-full sm:w-auto"
-                    >
-                        <ClipboardPaste className="h-4 w-4" />
-                        {t.upload.paste}
-                    </Button>
-                    <p className="text-xs text-muted-foreground text-center">
-                        {t.upload.pasteDesc}
-                    </p>
+                    />
                 </div>
             )}
-            {/* 屏幕截图按钮 - 只在客户端渲染 */}
-            {isScreenshotSupported() && (
-                <div className="flex flex-col items-center gap-2">
-                    <Button
-                        variant="outline"
-                        onClick={handleScreenshot}
-                        disabled={isAnalyzing || isScreenshotting}
-                        className="flex items-center gap-2 w-full sm:w-auto"
-                    >
-                        {isScreenshotting ? (
-                            <Loader2 className="h-4 w-4 animate-spin" />
-                        ) : (
-                            <Monitor className="h-4 w-4" />
-                        )}
-                        {isScreenshotting ? t.common.pleaseWait : t.upload.screenshot}
-                    </Button>
-                    <p className="text-xs text-muted-foreground text-center">
-                        {t.upload.screenshotDesc}
-                    </p>
-                </div>
+            {/* 隐藏的选择器始终存在，桌面端「从文件选择」也可用 */}
+            <HiddenFileInputs
+                cameraInput={zone.cameraInput}
+                albumInput={zone.albumInput}
+                fileInput={zone.fileInput}
+                handlePicked={zone.handlePicked}
+                allowMultiple={Boolean(onImagesSelect)}
+            />
+            {/* 触屏设备（手机、平板）显示拍照、相册、文件三个独立入口；用 CSS 媒体查询判断，不依赖渲染时的状态 */}
+            {zone.isClient && (
+                <ImageSourceButtons
+                    openSource={zone.openSource}
+                    isAnalyzing={zone.isAnalyzing}
+                />
             )}
+            <DragDropArea
+                getRootProps={zone.getRootProps}
+                getInputProps={zone.getInputProps}
+                isDragActive={zone.isDragActive}
+                isAnalyzing={zone.isAnalyzing}
+            />
+            <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-start justify-center gap-4">
+                {/* 剪贴板粘贴按钮 - 只在客户端渲染 */}
+                {zone.isClient && (
+                    <PasteButton
+                        onPaste={() => { void zone.handleClipboardRead(); }}
+                        isAnalyzing={zone.isAnalyzing}
+                    />
+                )}
+                {/* 屏幕截图按钮 - 只在客户端渲染 */}
+                {zone.isClient && isScreenshotSupported(zone.isClient) && (
+                    <ScreenshotButton
+                        onScreenshot={() => { void zone.handleScreenshot(); }}
+                        isAnalyzing={zone.isAnalyzing}
+                        isScreenshotting={zone.isScreenshotting}
+                    />
+                )}
             </div>
         </div>
     );

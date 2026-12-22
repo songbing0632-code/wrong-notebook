@@ -14,25 +14,33 @@ export const securityHeaders = [
   { key: "Content-Security-Policy", value: "frame-ancestors 'self'; base-uri 'self'; object-src 'none'; form-action 'self'" },
 ];
 
+/**
+ * AI 账户扩展：构建时用环境变量 AI_ACCOUNT_EXTENSION（相对项目根目录的文件路径）替换默认实现，见 doc/FORK_EXTENSION_POINTS.md。
+ */
+export function aiAccountExtensionPath(value = process.env.AI_ACCOUNT_EXTENSION): string {
+  const path = value?.trim();
+  if (!path) return './src/lib/ai/account-default.ts';
+  return path.startsWith('.') || path.startsWith('/') ? path : `./${path}`;
+}
+
+/**
+ * 顶栏与扩展导航插槽：构建时用环境变量 APP_SHELL_EXTENSION（相对项目根目录的文件路径）替换默认空实现，见 doc/FORK_EXTENSION_POINTS.md。
+ */
+export function appShellExtensionPath(value = process.env.APP_SHELL_EXTENSION): string {
+  const path = value?.trim();
+  if (!path) return './src/lib/app-shell-extension-default.tsx';
+  return path.startsWith('.') || path.startsWith('/') ? path : `./${path}`;
+}
+
 const nextConfig: NextConfig = {
   output: 'standalone',
-  serverExternalPackages: ['@prisma/client', 'bcryptjs'],
-  // 排除因 process.cwd() 动态路径被文件追踪误扫入 standalone 的开发、测试与打包目录
-  outputFileTracingExcludes: {
-    '*': [
-      './src/**/*',
-      './e2e/**/*',
-      './tests/**/*',
-      './coverage/**/*',
-      './packaging/**/*',
-      './dist/**/*',
-      './dist-scripts/**/*',
-      './doc/**/*',
-      './perf/**/*',
-      './scripts/**/*',
-      './.git/**/*',
-    ],
+  turbopack: {
+    resolveAlias: {
+      '@wrong-notebook/ai-account': aiAccountExtensionPath(),
+      '@wrong-notebook/app-shell-extension': appShellExtensionPath(),
+    },
   },
+  serverExternalPackages: ['@prisma/client', 'bcryptjs', 'sharp'],
   // 禁止 next dev 自动向 AGENTS.md / CLAUDE.md 写入 agent-rules 段落
   agentRules: false,
   poweredByHeader: false,

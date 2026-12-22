@@ -11,9 +11,15 @@ const mocks = vi.hoisted(() => ({
 vi.mock('next-auth', () => ({ getServerSession: mocks.getServerSession }));
 vi.mock('@/lib/auth', () => ({ authOptions: {} }));
 vi.mock('@/lib/logger', () => ({ createLogger: vi.fn(() => mocks.logger) }));
+vi.mock('@/lib/prisma', () => ({
+    prisma: {
+        user: { findUnique: vi.fn(async () => ({ id: 'user-1', email: 'u@localhost' })) },
+    },
+}));
 
 import { NextRequest } from 'next/server';
 import { POST } from '@/app/api/logs/frontend/route';
+import { frontendLogUserLimiter } from '@/lib/rate-limit';
 
 function makeRequest(body: unknown): NextRequest {
     return new NextRequest('http://localhost/api/logs/frontend', {
@@ -26,6 +32,7 @@ function makeRequest(body: unknown): NextRequest {
 describe('POST /api/logs/frontend', () => {
     beforeEach(() => {
         vi.clearAllMocks();
+        frontendLogUserLimiter.reset('user-1');
         mocks.getServerSession.mockResolvedValue({ user: { id: 'user-1', email: 'u@localhost' }, expires: '2099-01-01' });
     });
 
@@ -52,5 +59,40 @@ describe('POST /api/logs/frontend', () => {
         expect((await response.json()).count).toBe(50);
         expect(mocks.logger.info).toHaveBeenCalledTimes(50);
         expect(mocks.logger.info.mock.calls[0][1]).toHaveLength(2000);
+    });
+
+    it('非法请求体返回 400', async () => {
+        const response = await POST(makeRequest(null));
+
+        expect(response.status).toBe(400);
+        expect(mocks.logger.info).not.toHaveBeenCalled();
+    });
+
+    it('同一用户每分钟超过 120 次返回 429', async () => {
+        const send = () => POST(makeRequest({ level: 'info', prefix: '[x]', message: 'ok' }));
+        for (let i = 0; i < 120; i++) {
+            expect((await send()).status).toBe(200);
+        }
+
+        const response = await send();
+        expect(response.status).toBe(429);
+        expect(Number(response.headers.get('Retry-After'))).toBeGreaterThan(0);
+    });
+
+    it('请求体超过 512KB 返回 413，不写日志', async () => {
+        const response = await POST(makeRequest({ level: 'error', prefix: '[x]', message: 'a'.repeat(600 * 1024) }));
+
+        expect(response.status).toBe(413);
+        expect(mocks.logger.error).not.toHaveBeenCalled();
+    });
+
+    it('超大 context 只保留截断标记，避免日志条目无限膨胀', async () => {
+        const response = await POST(makeRequest({ level: 'error', prefix: '[x]', message: 'boom', context: { blob: 'b'.repeat(10 * 1024) } }));
+
+        expect(response.status).toBe(200);
+        expect(mocks.logger.error).toHaveBeenCalledWith(
+            expect.objectContaining({ truncated: true, userId: 'user-1' }),
+            'boom'
+        );
     });
 });

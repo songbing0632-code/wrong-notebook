@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { act } from 'react';
 import type { ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -9,13 +10,21 @@ import { TimeZoneProvider, useTimeZone } from '@/contexts/TimeZoneContext';
 import { apiClient } from '@/lib/api-client';
 import { translations } from '@/lib/translations';
 
-vi.mock('next/navigation', () => ({ useParams: () => ({ id: 'paper-1' }), useRouter: () => ({ push: vi.fn() }) }));
+vi.mock('next/navigation', () => ({ useParams: () => ({ id: 'paper-1' }), useRouter: () => ({ push: vi.fn() }), useSearchParams: () => new URLSearchParams() }));
+vi.mock('next-auth/react', () => ({ useSession: () => ({ data: { user: { role: 'admin' } } }) }));
 vi.mock('next/link', () => ({ default: ({ children, href }: { children: ReactNode; href: string }) => <a href={href}>{children}</a> }));
 vi.mock('@/components/ui/back-button', () => ({ BackButton: () => null }));
 vi.mock('@/components/exam/exam-question-card', () => ({
     ExamQuestionCard: ({ onResultChange }: { onResultChange?: (result: 'correct') => void }) => <button onClick={() => onResultChange?.('correct')}>选择做对</button>,
 }));
 vi.mock('@/lib/api-client', () => ({ apiClient: { get: vi.fn(), post: vi.fn() } }));
+vi.mock('@/lib/background-task-store', () => ({
+    backgroundTaskStore: {
+        getSnapshot: () => [],
+        refresh: async () => undefined,
+        subscribe: () => () => undefined,
+    },
+}));
 
 let root: Root;
 let container: HTMLDivElement;

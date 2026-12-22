@@ -5,7 +5,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useLanguage } from "@/contexts/LanguageContext";
-import type { MistakeStatus } from "@/lib/mistake-status";
+import type { MistakeStatus } from "@/lib/question/mistake-status";
 import type { CorrectionDraft, UpdateDraft } from "./types";
 
 interface MistakeFieldsProps {
@@ -41,7 +41,7 @@ export function MistakeFields({ data, onChange }: MistakeFieldsProps) {
                     <MarkdownEditor
                         value={data.wrongAnswerText || ""}
                         onChange={(value) => onChange({ wrongAnswerText: value, mistakeStatus: value.trim() ? "wrong_attempt" : data.mistakeStatus })}
-                        className="min-h-[100px] font-mono text-sm"
+                        className="min-h-[100px] font-mono text-base md:text-sm"
                         placeholder={t.editor.wrongAnswerPlaceholder || "Leave blank if no wrong answer is visible"}
                     />
                 </div>
@@ -50,7 +50,7 @@ export function MistakeFields({ data, onChange }: MistakeFieldsProps) {
                     <MarkdownEditor
                         value={data.mistakeAnalysis || ""}
                         onChange={(value) => onChange({ mistakeAnalysis: value })}
-                        className="min-h-[140px] font-mono text-sm"
+                        className="min-h-[140px] font-mono text-base md:text-sm"
                         placeholder={t.editor.mistakeAnalysisPlaceholder || "Explain where and why the mistake happened"}
                     />
                 </div>

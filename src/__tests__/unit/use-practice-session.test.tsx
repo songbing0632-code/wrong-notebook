@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * 举一反三练习：读取上次生成的题目、生成新题、本地比对或 AI 判题、直接看答案
  */
@@ -7,11 +8,24 @@ import type { Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LanguageProvider } from '@/contexts/LanguageContext';
 import { translations } from '@/lib/translations';
-import { usePracticeSession } from '@/lib/use-practice-session';
+import { usePracticeSession } from '@/lib/hooks/use-practice-session';
 
 const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }));
 
-vi.mock('@/lib/api-client', () => ({ apiClient: { get: mocks.get, post: mocks.post } }));
+vi.mock('@/lib/api-client', () => ({
+    apiClient: { get: mocks.get, post: mocks.post },
+    ApiError: class ApiError extends Error {
+        status: number;
+        statusText: string;
+        data: unknown;
+        constructor(status: number, statusText: string, data: unknown) {
+            super('ApiError');
+            this.status = status;
+            this.statusText = statusText;
+            this.data = data;
+        }
+    },
+}));
 vi.mock('@/lib/frontend-logger', () => ({ frontendLogger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 
 type Session = ReturnType<typeof usePracticeSession>;
@@ -38,7 +52,9 @@ async function render(id: string | null = 'item-1') {
 /** 按地址返回设置和上次练习 */
 function mockGet(practice: unknown = null) {
     mocks.get.mockImplementation(async (url: string) => (
-        url === '/api/settings' ? { timeouts: { analyze: 60000 } } : { practice }
+        url === '/api/settings' ? { timeouts: { analyze: 60000 } }
+            : url === '/api/tasks' ? { tasks: [] }
+            : { practice }
     ));
 }
 
@@ -83,12 +99,38 @@ describe('usePracticeSession', () => {
         await act(async () => session.generateQuestion());
 
         expect(mocks.post).toHaveBeenCalledWith('/api/practice/generate',
-            { errorItemId: 'item-1', language: expect.any(String), difficulty: 'easy' },
+            { errorItemId: 'item-1', language: expect.any(String), difficulty: 'easy', source: 'ai' },
             { timeout: 60000, recoverable: true });
         expect(session.question?.questionText).toBe('3 + 4 = ?');
         expect(session.generatedDifficulty).toBe('easy');
         expect(session.questionVersion).toBe(1);
         expect(session.loading).toBe(false);
+    });
+
+    it('选择真题库时按 bank 来源请求，并记住来源', async () => {
+        mocks.post.mockResolvedValueOnce(generated);
+        await render();
+
+        await act(async () => session.setSource('bank'));
+        await act(async () => session.generateQuestion());
+
+        expect(mocks.post).toHaveBeenCalledWith('/api/practice/generate',
+            { errorItemId: 'item-1', language: expect.any(String), difficulty: 'medium', source: 'bank' },
+            { timeout: 60000, recoverable: true });
+        expect(session.source).toBe('bank');
+    });
+
+    it('选择真题库变式时按 bankVariant 来源请求', async () => {
+        mocks.post.mockResolvedValueOnce(generated);
+        await render();
+
+        await act(async () => session.setSource('bankVariant'));
+        await act(async () => session.generateQuestion());
+
+        expect(mocks.post).toHaveBeenCalledWith('/api/practice/generate',
+            { errorItemId: 'item-1', language: expect.any(String), difficulty: 'medium', source: 'bankVariant' },
+            { timeout: 60000, recoverable: true });
+        expect(session.source).toBe('bankVariant');
     });
 
     it('生成失败时按错误码显示对应提示', async () => {

@@ -1,10 +1,16 @@
 /**
  * MiniMax Code 登录凭据与签到记录，保存在配置目录的 minimax-code.json（与 app-config.json 同目录，不入库）。
+ * 中国站与国际站的账号分别存放（凭据互不通用）；旧版只有中国站时，顶层字段按中国站读取。
  * 单独存放是因为 refresh token 一次性轮换：刷新后必须立即落盘，不能被设置页保存整份配置时覆盖。
  */
+
+import "server-only";
+
 import fs from 'fs';
 import path from 'path';
+import { writeFileAtomicSync } from '../atomic-file';
 import type { DeviceLogin } from './api';
+import type { MiniMaxCodeSite } from './constants';
 
 export interface MiniMaxCodeAccount {
     accessToken: string;
@@ -36,26 +42,36 @@ export interface MiniMaxCodeState {
     lastCheckin?: MiniMaxCodeCheckinRecord;
 }
 
+/** 一个站点一组状态；旧版文件的顶层字段视为中国站 */
+export interface MiniMaxCodeStore {
+    cn?: MiniMaxCodeState;
+    global?: MiniMaxCodeState;
+}
+
 function stateFilePath(): string {
     return path.join(process.env.CONFIG_DIR || path.join(process.cwd(), 'config'), 'minimax-code.json');
 }
 
-export function readMiniMaxCodeState(): MiniMaxCodeState {
+function readStore(): MiniMaxCodeStore {
     try {
         const parsed = JSON.parse(fs.readFileSync(stateFilePath(), 'utf-8'));
-        return parsed && typeof parsed === 'object' ? parsed as MiniMaxCodeState : {};
+        if (!parsed || typeof parsed !== 'object') return {};
+        const raw = parsed as Record<string, unknown>;
+        const legacy = ['account', 'pendingLogin', 'lastCheckin'].some((key) => key in raw);
+        return legacy ? { cn: raw as MiniMaxCodeState } : raw as MiniMaxCodeStore;
     } catch {
         return {};
     }
 }
 
-/** 读取、修改并原子写回；返回写入后的状态 */
-export function updateMiniMaxCodeState(update: (state: MiniMaxCodeState) => MiniMaxCodeState): MiniMaxCodeState {
-    const next = update(readMiniMaxCodeState());
-    const file = stateFilePath();
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
-    fs.renameSync(tmp, file);
+export function readMiniMaxCodeState(site: MiniMaxCodeSite = 'cn'): MiniMaxCodeState {
+    return readStore()[site] ?? {};
+}
+
+/** 读取、修改并原子写回某个站点的状态；返回写入后的状态 */
+export function updateMiniMaxCodeState(update: (state: MiniMaxCodeState) => MiniMaxCodeState, site: MiniMaxCodeSite = 'cn'): MiniMaxCodeState {
+    const next = update(readMiniMaxCodeState(site));
+    const store = readStore();
+    writeFileAtomicSync(stateFilePath(), JSON.stringify({ ...store, [site]: next }, null, 2), { mode: 0o600, directoryMode: 0o700 });
     return next;
 }

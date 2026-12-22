@@ -7,7 +7,8 @@ import { ModelSelector } from "@/components/ui/model-selector";
 import { FieldLabel } from "@/components/settings/field-label";
 import { useLanguage } from "@/contexts/LanguageContext";
 import { VENDOR_PRESETS } from "@/lib/ai/vendor-presets";
-import type { VendorConfig, VendorProviderId } from "@/lib/ai/vendor-presets";
+import type { VendorConfig, VendorPreset, VendorProviderId } from "@/lib/ai/vendor-presets";
+import type { ThinkingLevel } from "@/lib/ai/thinking-level";
 
 interface VendorSettingsProps {
     provider: VendorProviderId;
@@ -15,26 +16,40 @@ interface VendorSettingsProps {
     onChange: (value: VendorConfig) => void;
 }
 
-/** MiniMax、GLM 等国产大模型官方渠道的配置表单，地址和模型留空时使用官方默认值 */
+/** 兼容渠道的配置表单，地址和模型留空时使用预设值 */
 export function VendorSettings({ provider, value, onChange }: VendorSettingsProps) {
     const { t } = useLanguage();
-    const preset = VENDOR_PRESETS[provider];
+    const preset: VendorPreset = VENDOR_PRESETS[provider];
     const update = (key: keyof VendorConfig, next: string) => onChange({ ...value, [key]: next });
-    // 默认地址为套餐地址的渠道单独说明按量付费和国际站的地址
+    const updateThinkingLevel = (level: ThinkingLevel | undefined) => onChange({ ...value, thinkingLevel: level });
+    // 各渠道特有的地址说明
     const baseUrlHints: Partial<Record<VendorProviderId, string>> = {
         qwen: t.settings?.ai?.qwenBaseUrlHint,
         stepfun: t.settings?.ai?.stepfunBaseUrlHint,
+        mimo: t.settings?.ai?.mimoBaseUrlHint,
+        hunyuan: t.settings?.ai?.hunyuanBaseUrlHint,
         volcengine: t.settings?.ai?.volcengineBaseUrlHint,
         "volcengine-agent": t.settings?.ai?.volcengineAgentBaseUrlHint,
         "volcengine-coding": t.settings?.ai?.volcengineCodingBaseUrlHint,
+        siliconflow: t.settings?.ai?.siliconflowBaseUrlHint,
+        "siliconflow-global": t.settings?.ai?.siliconflowGlobalBaseUrlHint,
+        "openai-responses": t.settings?.ai?.openaiResponsesBaseUrlHint,
+        openrouter: t.settings?.ai?.openrouterBaseUrlHint,
     };
+    // 免费额度说明：火山引擎新用户免费试用、硅基流动免费模型与体验赠金
+    const freeNotices: Partial<Record<VendorProviderId, { title: string; body: string }>> = {
+        "volcengine-free": t.settings?.ai?.volcengineFree,
+        siliconflow: t.settings?.ai?.siliconflowFree,
+        "siliconflow-global": t.settings?.ai?.siliconflowGlobalFree,
+    };
+    const notice = freeNotices[provider];
 
     return (
         <div className="space-y-3 animate-in fade-in slide-in-from-top-2">
-            {provider === "volcengine-free" && (
+            {notice && (
                 <div className="rounded-md border border-green-200 bg-green-50 p-3 text-xs text-green-800 dark:border-green-900 dark:bg-green-950/40 dark:text-green-300">
-                    <p className="font-medium">{t.settings.ai.volcengineFree.title}</p>
-                    <p className="mt-1">{t.settings.ai.volcengineFree.body}</p>
+                    <p className="font-medium">{notice.title}</p>
+                    <p className="mt-1">{notice.body}</p>
                 </div>
             )}
             <div className="space-y-2">
@@ -42,7 +57,7 @@ export function VendorSettings({ provider, value, onChange }: VendorSettingsProp
                 <PasswordInput
                     value={value?.apiKey || ""}
                     onChange={(e) => update("apiKey", e.target.value)}
-                    placeholder="sk-..."
+                    placeholder={preset.defaultApiKey ?? "sk-..."}
                 />
                 <p className="text-xs text-muted-foreground">
                     {t.settings?.ai?.vendorApiKeyHint || "Get an API key from the console:"}{" "}
@@ -56,14 +71,16 @@ export function VendorSettings({ provider, value, onChange }: VendorSettingsProp
                     onChange={(e) => update("baseUrl", e.target.value)}
                     placeholder={preset.baseUrl}
                 />
-                <p className="text-xs text-muted-foreground">{baseUrlHints[provider] ?? t.settings?.ai?.vendorBaseUrlHint}</p>
+                <p className="text-xs text-muted-foreground">{provider === "ollama" ? t.settings?.ai?.ollamaHint : baseUrlHints[provider] ?? t.settings?.ai?.vendorBaseUrlHint}</p>
             </div>
             <ModelSelector
                 provider={provider}
-                apiKey={value?.apiKey}
+                apiKey={value?.apiKey || preset.defaultApiKey}
                 baseUrl={value?.baseUrl}
                 currentModel={value?.model || preset.model}
                 onModelChange={(model) => update("model", model)}
+                thinkingLevel={value?.thinkingLevel}
+                onThinkingLevelChange={updateThinkingLevel}
                 docsHref={preset.docs.models}
             />
         </div>

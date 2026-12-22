@@ -15,6 +15,7 @@ vi.mock('@google/genai', () => {
                 generateContent: mockGenerateContent,
             };
         },
+        ThinkingLevel: { MINIMAL: 'MINIMAL', LOW: 'LOW', MEDIUM: 'MEDIUM', HIGH: 'HIGH', XHIGH: 'XHIGH' },
     };
 });
 
@@ -50,11 +51,9 @@ vi.mock('@/lib/ai/tag-service', () => ({
 
 // Delayed import to ensure mocks are applied
 import { GeminiProvider } from '@/lib/ai/gemini-provider';
-import type { ParsedQuestion } from '@/lib/ai/types';
+import { parseQuestionResponse } from '@/lib/ai/response-parser';
 
 type PrivateGeminiProvider = {
-    parseResponse(text: string): ParsedQuestion;
-    extractTag(text: string, tagName: string): string | null;
     handleError(error: unknown): never;
 };
 
@@ -69,20 +68,42 @@ describe('Gemini Provider 响应解析', () => {
         mockGenerateContent.mockResolvedValue(response('1. （5分）求 2+2 的值。'));
         expect((await provider.generateSimilarQuestion('原题', [])).questionText).toBe('求 2+2 的值。');
         expect(mockGenerateContent.mock.calls[0][0].config.systemInstruction).toContain('只能生成填空题或解答题');
+        expect(mockGenerateContent.mock.calls[0][0].config.abortSignal).toBeInstanceOf(AbortSignal);
         mockGenerateContent.mockResolvedValue(response('求和。\nA. 2\nB. 4'));
         await expect(provider.generateSimilarQuestion('原题', [])).rejects.toThrow('AI_RESPONSE_ERROR');
     });
-    let provider: GeminiProvider;
+
+    it('Gemini 3 / 4 按设置发送 thinkingLevel（含 minimal 与 xhigh），2.5 发送 thinkingBudget', async () => {
+        mockGenerateContent.mockResolvedValue({ text: '<question_text>Q</question_text><answer_text>A</answer_text><analysis>An</analysis><subject>数学</subject>' });
+        await new GeminiProvider({ apiKey: 'test-key', model: 'gemini-3-pro', thinkingLevel: 'high' }).generateSimilarQuestion('原题', []);
+        expect(mockGenerateContent.mock.calls[0][0].config.thinkingConfig).toEqual({ thinkingLevel: 'HIGH' });
+
+        mockGenerateContent.mockClear();
+        mockGenerateContent.mockResolvedValue({ text: '<question_text>Q</question_text><answer_text>A</answer_text><analysis>An</analysis><subject>数学</subject>' });
+        await new GeminiProvider({ apiKey: 'test-key', model: 'gemini-4-hydrogen', thinkingLevel: 'xhigh' }).generateSimilarQuestion('原题', []);
+        expect(mockGenerateContent.mock.calls[0][0].config.thinkingConfig).toEqual({ thinkingLevel: 'XHIGH' });
+
+        mockGenerateContent.mockClear();
+        mockGenerateContent.mockResolvedValue({ text: '<question_text>Q</question_text><answer_text>A</answer_text><analysis>An</analysis><subject>数学</subject>' });
+        await new GeminiProvider({ apiKey: 'test-key', model: 'gemini-4-carbon', thinkingLevel: 'xhigh' }).generateSimilarQuestion('原题', []);
+        expect(mockGenerateContent.mock.calls[0][0].config.thinkingConfig).toEqual({ thinkingLevel: 'HIGH' });
+
+        mockGenerateContent.mockClear();
+        mockGenerateContent.mockResolvedValue({ text: '<question_text>Q</question_text><answer_text>A</answer_text><analysis>An</analysis><subject>数学</subject>' });
+        await new GeminiProvider({ apiKey: 'test-key', model: 'gemini-3.8-flash', thinkingLevel: 'minimal' }).generateSimilarQuestion('原题', []);
+        expect(mockGenerateContent.mock.calls[0][0].config.thinkingConfig).toEqual({ thinkingLevel: 'MINIMAL' });
+
+        mockGenerateContent.mockClear();
+        mockGenerateContent.mockResolvedValue({ text: '<question_text>Q</question_text><answer_text>A</answer_text><analysis>An</analysis><subject>数学</subject>' });
+        await new GeminiProvider({ apiKey: 'test-key', model: 'gemini-2.5-flash', thinkingLevel: 'low' }).generateSimilarQuestion('原题', []);
+        expect(mockGenerateContent.mock.calls[0][0].config.thinkingConfig).toEqual({ thinkingBudget: 1024 });
+    });
 
     beforeEach(() => {
         vi.clearAllMocks();
-        provider = new GeminiProvider({
-            apiKey: 'test-key',
-            model: 'gemini-2.0-flash',
-        });
     });
 
-    describe('parseResponse', () => {
+    describe('parseQuestionResponse', () => {
         it('应该正确解析包含所有必需标签的响应', () => {
             const mockResponse = `
 <question_text>求函数 f(x) = x^2 的最小值</question_text>
@@ -93,7 +114,7 @@ describe('Gemini Provider 响应解析', () => {
 <requires_image>true</requires_image>
             `.trim();
 
-            const result = asPrivateProvider(provider).parseResponse(mockResponse);
+            const result = parseQuestionResponse(mockResponse);
 
             expect(result.questionText).toBe('求函数 f(x) = x^2 的最小值');
             expect(result.answerText).toBe('最小值为 0');
@@ -114,7 +135,7 @@ describe('Gemini Provider 响应解析', () => {
 <mistake_analysis>移项后没有正确处理常数项。</mistake_analysis>
             `.trim();
 
-            const result = asPrivateProvider(provider).parseResponse(mockResponse);
+            const result = parseQuestionResponse(mockResponse);
 
             expect(result.wrongAnswerText).toBe('x = 4');
             expect(result.mistakeStatus).toBe('wrong_attempt');
@@ -128,7 +149,7 @@ describe('Gemini Provider 响应解析', () => {
 <analysis>测试解析</analysis>
             `.trim();
 
-            const result = asPrivateProvider(provider).parseResponse(mockResponse);
+            const result = parseQuestionResponse(mockResponse);
 
             expect(result.wrongAnswerText).toBe('');
             expect(result.mistakeAnalysis).toBe('');
@@ -144,7 +165,7 @@ describe('Gemini Provider 响应解析', () => {
 <mistake_status>unknown</mistake_status>
             `.trim();
 
-            const result = asPrivateProvider(provider).parseResponse(mockResponse);
+            const result = parseQuestionResponse(mockResponse);
 
             expect(result.wrongAnswerText).toBe('错误解答');
             expect(result.mistakeStatus).toBe('wrong_attempt');
@@ -156,7 +177,7 @@ describe('Gemini Provider 响应解析', () => {
 <answer_text>测试答案</answer_text>
             `.trim();
 
-            expect(() => asPrivateProvider(provider).parseResponse(mockResponse)).toThrow('Missing critical XML tags');
+            expect(() => parseQuestionResponse(mockResponse)).toThrow('Missing critical XML tags');
         });
     });
 });
@@ -279,7 +300,7 @@ describe('Gemini Provider 知识点重新标注', () => {
 
         const tags = await provider.suggestKnowledgeTags({ questionText: '题目', subject: '数学', allowedTags: ['鸡兔同笼'] });
 
-        expect(tags).toEqual({ tags: ['鸡兔同笼'], difficultyStars: null });
+        expect(tags).toEqual({ tags: ['鸡兔同笼'], difficultyStars: null, questionType: null });
     });
 });
 
@@ -323,6 +344,16 @@ describe('Gemini Provider 修复 LaTeX', () => {
         const provider = new GeminiProvider({ apiKey: 'test-key' });
 
         expect(await provider.fixLatex(latexInput)).toEqual({ answerText: '$\\frac{1}{2}$' });
+    });
+});
+
+describe('Gemini Provider 修正题目文字', () => {
+    it('解析修正结果', async () => {
+        mockGenerateContent.mockResolvedValue({ text: '{"questions":[{"id":"q1","text":"100公顷","uncertain":[]}]}' });
+        const provider = new GeminiProvider({ apiKey: 'test-key' });
+
+        expect(await provider.fixQuestionText([{ id: 'q1', text: '100公项' }])).toEqual([{ id: 'q1', text: '100公顷', uncertain: [] }]);
+        expect(mockGenerateContent.mock.calls.at(-1)?.[0].config.systemInstruction).toContain('【文字修正输出协议】');
     });
 });
 
@@ -372,10 +403,85 @@ describe('请求材料边界与标签约束回归', () => {
         expect(result.knowledgePoints).toEqual(['加法']);
         const request = mockGenerateContent.mock.calls.at(-1)?.[0];
         expect(request.config.systemInstruction).not.toContain(question);
-        expect(request.config.systemInstruction).toContain('9 个 XML 标签');
+        expect(request.config.systemInstruction).toContain('10 个 XML 标签');
         expect(JSON.parse(request.contents).data.questionText).toBe(question);
         expect(JSON.parse(request.contents).data.tagOptions.candidateTags).toEqual(candidates);
         const empty = await provider.reanswerQuestion(question, 'zh', '数学', undefined, null, { subjectName: '数学', tags: [] });
         expect(empty.knowledgePoints).toEqual([]);
+    });
+});
+
+describe('Gemini Provider 用量与请求 ID', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+    });
+
+    it('输出 token 计入思考部分，记录模型版本和响应 ID', async () => {
+        mockGenerateContent.mockResolvedValueOnce({
+            text: '{"correct":true,"reason":"一致"}',
+            usageMetadata: { promptTokenCount: 200, candidatesTokenCount: 30, thoughtsTokenCount: 70 },
+            modelVersion: 'gemini-2.0-flash-001',
+            responseId: 'resp-1',
+        });
+        const provider = new GeminiProvider({ apiKey: 'test-key', model: 'gemini-2.0-flash' });
+        const observer = vi.fn();
+        provider.observeCompletions(observer);
+
+        await provider.gradeAnswer({ questionText: '1+1', answerText: '2', userAnswer: '2' });
+
+        expect(observer).toHaveBeenCalledWith(expect.objectContaining({
+            task: 'grading',
+            usage: { inputTokens: 200, outputTokens: 100 },
+            model: 'gemini-2.0-flash-001',
+            requestId: 'resp-1',
+        }));
+    });
+
+    it('经网关时优先记录网关的请求 ID', async () => {
+        mockGenerateContent.mockResolvedValueOnce({
+            text: '{"correct":true,"reason":"一致"}',
+            responseId: 'resp-2',
+            sdkHttpResponse: { headers: { 'X-Oneapi-Request-Id': 'gateway-2' } },
+        });
+        const provider = new GeminiProvider({ apiKey: 'test-key', model: 'gemini-2.0-flash' });
+        const observer = vi.fn();
+        provider.observeCompletions(observer);
+
+        await provider.gradeAnswer({ questionText: '1+1', answerText: '2', userAnswer: '2' });
+
+        expect(observer.mock.calls[0][0]).toMatchObject({ requestId: 'gateway-2', model: 'gemini-2.0-flash' });
+    });
+});
+
+describe('Gemini Provider 图片 data URL 类型解析', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+    });
+
+    const reanswerReply = '<answer_text>x=1</answer_text><analysis>移项</analysis><knowledge_points>一元一次方程</knowledge_points>';
+
+    it.each([
+        ['data:image/png;base64,iVBORw0KGgo=', 'image/png', 'iVBORw0KGgo='],
+        ['data:image/webp;base64,UklGRg==', 'image/webp', 'UklGRg=='],
+        ['data:image/svg+xml;base64,PHN2Zz4=', 'image/svg+xml', 'PHN2Zz4='],
+        ['data:image/x-png;base64,AAAA', 'image/x-png', 'AAAA'],
+    ])('无显式 mimeType 时按 %s 的声明类型发送', async (dataUrl, mimeType, data) => {
+        mockGenerateContent.mockResolvedValue({ text: reanswerReply });
+        const provider = new GeminiProvider({ apiKey: 'test-key' });
+
+        await provider.reanswerQuestion('解方程 x+1=2', 'zh', '数学', dataUrl);
+
+        const contents = mockGenerateContent.mock.calls.at(-1)?.[0].contents;
+        expect(contents[1].inlineData).toEqual({ mimeType, data });
+    });
+
+    it('纯 base64 沿用显式 mimeType', async () => {
+        mockGenerateContent.mockResolvedValue({ text: '<subject>数学</subject><question_text>题目</question_text><answer_text>2</answer_text><analysis>计算</analysis><knowledge_points>加法</knowledge_points><requires_image>false</requires_image>' });
+        const provider = new GeminiProvider({ apiKey: 'test-key' });
+
+        await provider.analyzeImage('QUJD', 'image/webp', 'zh', 4, '数学');
+
+        const contents = mockGenerateContent.mock.calls.at(-1)?.[0].contents;
+        expect(contents[1].inlineData).toEqual({ mimeType: 'image/webp', data: 'QUJD' });
     });
 });

@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from './support/fixtures';
 import { ADMIN_PASSWORD } from './helpers';
 
 test('管理员可从设置重新打开安装向导，跳过各步骤后回到首页', async ({ page }) => {
@@ -8,7 +8,7 @@ test('管理员可从设置重新打开安装向导，跳过各步骤后回到�
     await page.locator('input[name="email"]').fill('admin@localhost');
     await page.locator('input[name="password"]').fill(ADMIN_PASSWORD);
     await page.locator('button[type="submit"]').click();
-    await page.waitForURL('**/', { timeout: 15000 });
+    await page.waitForURL('**/admin', { timeout: 15000 });
 
     // 设置 → 用户管理 → 重新运行安装向导
     await page.getByRole('button', { name: /^(设置|Settings)$/ }).click();
