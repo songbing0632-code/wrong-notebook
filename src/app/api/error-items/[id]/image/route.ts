@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma";
+import { serializeWrite } from "@/lib/db-write-queue";
 import { notFound, badRequest, internalError } from "@/lib/api-errors";
 import { withUser } from "@/lib/api-handler";
 import type { AuthenticatedContext } from "@/lib/api-handler";
@@ -8,6 +9,7 @@ import { createLogger } from "@/lib/logger";
 import { canWriteNotebook, errorItemAccessSelect, resolveErrorItemRole } from "@/lib/notebook-access";
 import { getMediaStorage, isMediaRef } from "@/lib/media/storage";
 import { persistImageValue } from "@/lib/media/persist";
+import { cleanupOrphanMediaRefs, syncEntityMediaRefs } from "@/lib/media/lifecycle";
 
 const logger = createLogger('api:error-items:image');
 
@@ -123,16 +125,34 @@ export const PUT = withUser(async (req: Request, { user, params }: RouteContext 
             return badRequest("INVALID_IMAGE");
         }
 
-        const item = await prisma.errorItem.findUnique({ where: { id }, select: errorItemAccessSelect(user.id) });
+        const item = await prisma.errorItem.findUnique({
+            where: { id },
+            select: {
+                ...errorItemAccessSelect(user.id),
+                originalImageUrl: true,
+                figureImage: true,
+                figureUploadImage: true,
+            },
+        });
         if (!item || !canWriteNotebook(resolveErrorItemRole(user.id, item))) {
             return notFound("Item not found");
         }
 
         const persisted = await persistImageValue(parsed.data.imageDataUrl);
-        const updated = await prisma.errorItem.update({
+        const updated = await serializeWrite(() => prisma.errorItem.update({
             where: { id },
             data: { originalImageUrl: persisted },
+        }));
+        await syncEntityMediaRefs({
+            entity: "error_item",
+            entityId: id,
+            userId: item.userId,
+            subjectId: item.subjectId,
+            mediaRefs: [persisted, item.figureImage, item.figureUploadImage],
         });
+        if (item.originalImageUrl && item.originalImageUrl !== persisted) {
+            await cleanupOrphanMediaRefs([item.originalImageUrl]);
+        }
         logger.info({ errorItemId: id, imageLength: persisted.length, external: isMediaRef(persisted) }, 'Original image replaced');
         const version = updated?.updatedAt instanceof Date ? updated.updatedAt.getTime() : Date.now();
         const clientUrl = isMediaRef(persisted)
@@ -154,15 +174,33 @@ export const DELETE = withUser(async (_req: Request, { user, params }: RouteCont
     const { id } = await params;
 
     try {
-        const item = await prisma.errorItem.findUnique({ where: { id }, select: errorItemAccessSelect(user.id) });
+        const item = await prisma.errorItem.findUnique({
+            where: { id },
+            select: {
+                ...errorItemAccessSelect(user.id),
+                originalImageUrl: true,
+                figureImage: true,
+                figureUploadImage: true,
+            },
+        });
         if (!item || !canWriteNotebook(resolveErrorItemRole(user.id, item))) {
             return notFound("Item not found");
         }
 
-        await prisma.errorItem.update({
+        await serializeWrite(() => prisma.errorItem.update({
             where: { id },
             data: { originalImageUrl: "" },
+        }));
+        await syncEntityMediaRefs({
+            entity: "error_item",
+            entityId: id,
+            userId: item.userId,
+            subjectId: item.subjectId,
+            mediaRefs: [item.figureImage, item.figureUploadImage],
         });
+        if (item.originalImageUrl) {
+            await cleanupOrphanMediaRefs([item.originalImageUrl]);
+        }
         logger.info({ errorItemId: id }, 'Original image deleted');
         return NextResponse.json({ originalImageUrl: "" });
     } catch (error) {
